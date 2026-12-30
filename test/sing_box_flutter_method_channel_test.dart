@@ -49,6 +49,24 @@ void main() {
     await expectLater(platform.getStatus(), throwsStateError);
   });
 
+  test('traffic decodes native counters and defaults null to zero', () async {
+    expect(await platform.getTraffic(), const VpnTrafficStats.zero());
+    response = {
+      'uploadBytes': 2048,
+      'downloadBytes': 4096,
+      'connectedAt': 1700000000000,
+    };
+    final traffic = await platform.getTraffic();
+    expect(traffic.uploadBytes, 2048);
+    expect(traffic.downloadBytes, 4096);
+    expect(
+      traffic.connectedAt,
+      DateTime.fromMillisecondsSinceEpoch(1700000000000, isUtc: true),
+    );
+    response = {'uploadBytes': 'bad'};
+    await expectLater(platform.getTraffic(), throwsFormatException);
+  });
+
   test('native start failures propagate to the caller', () async {
     failure = PlatformException(code: 'permission_denied');
     await expectLater(

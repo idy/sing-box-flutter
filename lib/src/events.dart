@@ -71,6 +71,68 @@ final class VpnStatus extends SingBoxEvent {
   String toString() => 'VpnStatus(${state.name})';
 }
 
+/// Cumulative traffic statistics for the active native VPN tunnel.
+final class VpnTrafficStats {
+  /// Creates an immutable traffic statistics snapshot.
+  const VpnTrafficStats({
+    required this.uploadBytes,
+    required this.downloadBytes,
+    this.connectedAt,
+  });
+
+  /// Empty traffic statistics used when disconnected or unavailable.
+  const VpnTrafficStats.zero()
+      : uploadBytes = 0,
+        downloadBytes = 0,
+        connectedAt = null;
+
+  /// Decodes a native traffic response.
+  factory VpnTrafficStats.fromMap(Map<Object?, Object?> value) {
+    final upload = _readNonNegativeInt(value['uploadBytes'], 'uploadBytes');
+    final download =
+        _readNonNegativeInt(value['downloadBytes'], 'downloadBytes');
+    final connectedAtMillis =
+        _readNonNegativeInt(value['connectedAt'], 'connectedAt');
+    return VpnTrafficStats(
+      uploadBytes: upload,
+      downloadBytes: download,
+      connectedAt: connectedAtMillis > 0
+          ? DateTime.fromMillisecondsSinceEpoch(connectedAtMillis, isUtc: true)
+          : null,
+    );
+  }
+
+  /// Total bytes uploaded through the active tunnel.
+  final int uploadBytes;
+
+  /// Total bytes downloaded through the active tunnel.
+  final int downloadBytes;
+
+  /// UTC timestamp when the active tunnel connected, or null when disconnected.
+  final DateTime? connectedAt;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is VpnTrafficStats &&
+          uploadBytes == other.uploadBytes &&
+          downloadBytes == other.downloadBytes &&
+          connectedAt == other.connectedAt;
+
+  @override
+  int get hashCode => Object.hash(uploadBytes, downloadBytes, connectedAt);
+
+  @override
+  String toString() =>
+      'VpnTrafficStats(uploadBytes: $uploadBytes, downloadBytes: $downloadBytes, connectedAt: $connectedAt)';
+
+  static int _readNonNegativeInt(Object? raw, String field) {
+    if (raw == null) return 0;
+    if (raw is int && raw >= 0) return raw;
+    throw FormatException('Malformed native VPN traffic $field.');
+  }
+}
+
 /// An optional, sanitized native diagnostic log entry.
 final class SingBoxLog extends SingBoxEvent {
   /// Creates a log entry.

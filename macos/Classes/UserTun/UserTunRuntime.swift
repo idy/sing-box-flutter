@@ -84,13 +84,21 @@ final class UserTunRuntime {
                     self.reply(result)
                     return
                 }
-                guard ["checkConfig", "requestPermission", "start", "stop", "getStatus"].contains(call.method) else {
+                guard ["checkConfig", "requestPermission", "start", "stop", "getStatus", "getTraffic"].contains(call.method) else {
                     self.reply(result, FlutterMethodNotImplemented)
                     return
                 }
                 guard self.initialized else { throw TunnelFailure.notInitialized }
                 switch call.method {
                 case "getStatus": self.reply(result, self.status.event)
+                case "getTraffic":
+                    let traffic: TunnelTraffic
+                    if let current = self.session, current.phase == .connected {
+                        traffic = current.service.traffic()
+                    } else {
+                        traffic = .zero
+                    }
+                    self.reply(result, traffic.map)
                 case "requestPermission": self.reply(result, self.dependencies.isPrivileged())
                 case "checkConfig":
                     guard let config = arguments["config"] as? String, !config.isEmpty else { throw TunnelFailure.invalidArguments }

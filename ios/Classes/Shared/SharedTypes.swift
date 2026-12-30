@@ -40,3 +40,25 @@ struct TunnelConfiguration: Codable {
     let name: String
     let coreFingerprint: String?
 }
+
+struct TunnelTraffic: Codable, Equatable {
+    let uploadBytes: Int64
+    let downloadBytes: Int64
+    let connectedAt: Int64
+
+    static let zero = TunnelTraffic()
+
+    init(uploadBytes: Int64 = 0, downloadBytes: Int64 = 0, connectedAt: Int64 = 0) {
+        self.uploadBytes = max(0, uploadBytes)
+        self.downloadBytes = max(0, downloadBytes)
+        self.connectedAt = max(0, connectedAt)
+    }
+
+    var map: [String: Any] {
+        [
+            "uploadBytes": max(0, uploadBytes),
+            "downloadBytes": max(0, downloadBytes),
+            "connectedAt": max(0, connectedAt),
+        ]
+    }
+}

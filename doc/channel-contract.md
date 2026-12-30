@@ -41,6 +41,9 @@ repository is `idy/sing-box-flutter`. Native core inputs are pinned in
   Do not report connected until the native core and tunnel have started successfully.
 - `stop`: stops the VPN and releases resources. Returns null.
 - `getStatus`: returns a status event map.
+- `getTraffic`: returns `{uploadBytes: int, downloadBytes: int, connectedAt: int}`
+  with monotonic byte totals for the active tunnel and Unix epoch milliseconds
+  when it connected (all zero when disconnected or unavailable).
 
 Initialize must complete before all methods except `getVersion`. Methods must report
 errors rather than silently simulating a connection. The VPN survives Flutter event

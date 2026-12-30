@@ -32,7 +32,7 @@ class SingBoxFlutterPluginTest {
 
     @Test
     fun methodsRequireInitializationIncludingPermissionAndStatus() {
-        listOf("getStatus", "checkConfig", "start", "stop", "requestPermission").forEach { method ->
+        listOf("getStatus", "getTraffic", "checkConfig", "start", "stop", "requestPermission").forEach { method ->
             val result = RecordingResult()
             plugin.onMethodCall(MethodCall(method, null), result)
             NativeRuntime.worker.submit {}.get(5, TimeUnit.SECONDS)
@@ -109,6 +109,30 @@ class SingBoxFlutterPluginTest {
         assertEquals(null, NativeRuntime.service)
         NativeRuntime.worker.submit { NativeRuntime.stop() }.get(5, TimeUnit.SECONDS)
         assertEquals(2, completed)
+    }
+
+    @Test
+    fun trafficReturnsZerosWhenStoppedAndClampsNegativeCounters() {
+        assertEquals(SingBoxVpnService.ZERO_TRAFFIC, NativeRuntime.traffic())
+        val controller = Robolectric.buildService(SingBoxVpnService::class.java).create()
+        try {
+            val service = controller.get()
+            assertEquals(SingBoxVpnService.ZERO_TRAFFIC, service.getTraffic())
+            assertEquals(SingBoxVpnService.ZERO_TRAFFIC, NativeRuntime.traffic())
+        } finally {
+            controller.destroy()
+            NativeRuntime.worker.submit {}.get(5, TimeUnit.SECONDS)
+        }
+        val fake = object {
+            @Suppress("unused")
+            fun positive(): Long = 4096L
+
+            @Suppress("unused")
+            fun negative(): Long = -12L
+        }
+        assertEquals(4096L, SingBoxVpnService.invokeCounter(fake, fake.javaClass.getMethod("positive")))
+        assertEquals(0L, SingBoxVpnService.invokeCounter(fake, fake.javaClass.getMethod("negative")))
+        assertEquals(0L, SingBoxVpnService.invokeCounter(fake, null))
     }
 
     @Test

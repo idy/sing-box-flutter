@@ -27,7 +27,8 @@ import io.nekohasekai.libbox.TunOptions
 import java.util.concurrent.atomic.AtomicBoolean
 
 class SingBoxVpnService : VpnService(), CommandServerHandler {
-    private var commandServer: CommandServer? = null // NativeRuntime.worker only.
+    @Volatile
+    private var commandServer: CommandServer? = null // Written on NativeRuntime.worker only.
     private val stopCompletions = mutableListOf<() -> Unit>() // NativeRuntime.worker only.
     private lateinit var platform: AndroidPlatform
     private val fdLock = Any()
@@ -97,6 +98,16 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
         } catch (_: Exception) {
             shutdownOnWorker("The native core could not start the VPN. Check the configuration and Android VPN permission.")
         }
+    }
+
+    internal fun getTraffic(): Map<String, Long> {
+        val server = commandServer ?: return ZERO_TRAFFIC
+        if (destroyed.get() || revoked.get()) return ZERO_TRAFFIC
+        return mapOf(
+            "uploadBytes" to invokeCounter(server, trafficUploadMethod),
+            "downloadBytes" to invokeCounter(server, trafficDownloadMethod),
+            "connectedAt" to invokeCounter(server, connectedAtMethod),
+        )
     }
 
     internal fun requestStopOnWorker(completion: (() -> Unit)?) {
@@ -235,5 +246,27 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
         private const val ACTION_STOP = "dev.idy.sing_box_flutter.STOP"
         private const val CHANNEL_ID = "dev.idy.sing_box_flutter.vpn"
         private const val NOTIFICATION_ID = 0x5342
+        internal val ZERO_TRAFFIC: Map<String, Long> = mapOf(
+            "uploadBytes" to 0L,
+            "downloadBytes" to 0L,
+            "connectedAt" to 0L,
+        )
+
+        // Selected cores expose monotonic traffic counters on CommandServer.
+        // Cached reflection keeps legacy upstream libbox AARs source-compatible.
+        private val trafficUploadMethod by lazy {
+            runCatching { CommandServer::class.java.getMethod("trafficUploadBytes") }.getOrNull()
+        }
+        private val trafficDownloadMethod by lazy {
+            runCatching { CommandServer::class.java.getMethod("trafficDownloadBytes") }.getOrNull()
+        }
+        private val connectedAtMethod by lazy {
+            runCatching { CommandServer::class.java.getMethod("connectedAtMillis") }.getOrNull()
+        }
+
+        internal fun invokeCounter(target: Any, method: java.lang.reflect.Method?): Long =
+            runCatching { (method?.invoke(target) as? Number)?.toLong() }
+                .getOrNull()
+                ?.coerceAtLeast(0L) ?: 0L
     }
 }

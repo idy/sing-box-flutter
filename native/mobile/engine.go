@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	box "github.com/sagernet/sing-box"
@@ -22,13 +23,15 @@ import (
 )
 
 type boxEngine struct {
-	box       *box.Box
-	ctx       context.Context
-	pause     pause.Manager
-	log       *os.File
-	logPath   string
-	closeOnce sync.Once
-	closeErr  error
+	box         *box.Box
+	ctx         context.Context
+	pause       pause.Manager
+	tracker     *trafficTracker
+	connectedAt atomic.Int64
+	log         *os.File
+	logPath     string
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 func newBoxEngine(ctx context.Context, platform PlatformInterface, options option.Options) (mobileEngine, error) {
@@ -43,7 +46,12 @@ func newBoxEngine(ctx context.Context, platform PlatformInterface, options optio
 	if err != nil {
 		return nil, err
 	}
-	engine := &boxEngine{ctx: ctx, pause: service.FromContext[pause.Manager](ctx), logPath: path}
+	engine := &boxEngine{
+		ctx:     ctx,
+		pause:   service.FromContext[pause.Manager](ctx),
+		tracker: newTrafficTracker(),
+		logPath: path,
+	}
 	// Preparing validates constructors without runtime storage side effects.
 	// Activation reports log access failures as startup failures, not config errors.
 	if prepared, _ := ctx.Value(standalonePreparationKey{}).(bool); !prepared {
@@ -73,6 +81,9 @@ func newBoxEngine(ctx context.Context, platform PlatformInterface, options optio
 		engine.event("create failed")
 		_ = engine.Close()
 		return nil, errors.New("could not create mobile service")
+	}
+	if router := engine.box.Router(); router != nil {
+		router.AppendTracker(engine.tracker)
 	}
 	return engine, nil
 }
@@ -169,6 +180,7 @@ func (e *boxEngine) Start() error {
 	if err != nil {
 		e.event("start failed")
 	} else {
+		e.connectedAt.Store(time.Now().UnixMilli())
 		e.event("started")
 	}
 	return err
@@ -176,6 +188,7 @@ func (e *boxEngine) Start() error {
 
 func (e *boxEngine) Close() error {
 	e.closeOnce.Do(func() {
+		e.connectedAt.Store(0)
 		if e.box != nil {
 			e.closeErr = e.box.Close()
 		}
@@ -205,3 +218,21 @@ func (e *boxEngine) Pause() { e.box.CloseIdleConnections(); e.pause.DevicePause(
 // DeviceWake is a no-op when the device is not paused.
 func (e *boxEngine) Wake()               { e.pause.DeviceWake(); e.event("awake") }
 func (e *boxEngine) NeedWIFIState() bool { return e.box.Network().NeedWIFIState() }
+
+func (e *boxEngine) TrafficUploadBytes() int64 {
+	if e.tracker == nil {
+		return 0
+	}
+	return e.tracker.UploadBytes()
+}
+
+func (e *boxEngine) TrafficDownloadBytes() int64 {
+	if e.tracker == nil {
+		return 0
+	}
+	return e.tracker.DownloadBytes()
+}
+
+func (e *boxEngine) ConnectedAtMillis() int64 {
+	return e.connectedAt.Load()
+}

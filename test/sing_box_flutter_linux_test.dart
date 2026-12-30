@@ -883,4 +883,8 @@ void main() {
     expect((await plugin.events.first as VpnStatus).state,
         VpnConnectionState.error);
   });
+
+  test('Linux backend cleanly inherits zero getTraffic default', () async {
+    expect(await plugin.getTraffic(), const VpnTrafficStats.zero());
+  });
 }

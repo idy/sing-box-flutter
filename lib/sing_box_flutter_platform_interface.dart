@@ -49,6 +49,11 @@ abstract class SingBoxFlutterPlatform extends PlatformInterface {
   /// Queries the current native connection state.
   Future<VpnStatus> getStatus() => throw UnimplementedError('getStatus');
 
+  /// Queries cumulative traffic statistics for the active native VPN tunnel.
+  ///
+  /// Returns [VpnTrafficStats.zero] when disconnected or unsupported.
+  Future<VpnTrafficStats> getTraffic() async => const VpnTrafficStats.zero();
+
   /// Broadcast native status and diagnostic events.
   Stream<SingBoxEvent> get events => throw UnimplementedError('events');
 }

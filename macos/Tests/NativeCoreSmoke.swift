@@ -40,9 +40,12 @@ struct NativeCoreSmoke {
         let prepared = try server.prepareService(config, overrides: LibboxOverrideOptions())
         precondition(!prepared.hasTun && prepared.dnsMode == LibboxDNSModeDisabled)
         print("Monitored native service prepared; activating.")
+        precondition(server.trafficUploadBytes() == 0 && server.trafficDownloadBytes() == 0 && server.connectedAtMillis() == 0)
         try server.activateService()
+        precondition(server.connectedAtMillis() > 0 && server.trafficUploadBytes() >= 0 && server.trafficDownloadBytes() >= 0)
         print("Monitored native service activated; closing before restart.")
         try server.closeService()
+        precondition(server.trafficUploadBytes() == 0 && server.trafficDownloadBytes() == 0 && server.connectedAtMillis() == 0)
         print("Monitored native service closed; restarting.")
         try server.startOrReloadService(config, options: LibboxOverrideOptions())
         try server.closeService()
@@ -73,6 +76,8 @@ struct NativeCoreSmoke {
         let second = SingBoxFlutterPlugin()
         let current = await call(second, "getStatus") as? [String: Any]
         precondition(current?["type"] as? String == "status" && current?["state"] as? String == "disconnected")
+        let traffic = await call(second, "getTraffic") as? [String: Any]
+        precondition(traffic?["uploadBytes"] as? Int64 == 0 && traffic?["downloadBytes"] as? Int64 == 0 && traffic?["connectedAt"] as? Int64 == 0)
         let validation = await call(second, "checkConfig", ["config": config])
         precondition(validation == nil)
         print("Flutter channel contract: initialized runtime survives a new plugin instance and event cancellation; native validation is credential-safe.")

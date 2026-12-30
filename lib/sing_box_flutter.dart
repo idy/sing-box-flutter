@@ -113,6 +113,13 @@ class SingBoxFlutter {
   /// Queries native state, including after the Flutter UI has restarted.
   Future<VpnStatus> getStatus() => SingBoxFlutterPlatform.instance.getStatus();
 
+  /// Queries cumulative traffic statistics for the active native tunnel.
+  ///
+  /// Returns [VpnTrafficStats.zero] when disconnected or on backends that do
+  /// not report tunnel traffic counters.
+  Future<VpnTrafficStats> getTraffic() =>
+      SingBoxFlutterPlatform.instance.getTraffic();
+
   /// Broadcast native events. Each new native subscription receives its status.
   Stream<SingBoxEvent> get events => SingBoxFlutterPlatform.instance.events;
 

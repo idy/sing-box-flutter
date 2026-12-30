@@ -62,6 +62,11 @@ struct PreflightSmoke {
         precondition(decodedSession.coreFingerprint == nil)
         let event = TunnelStatus("error", message: String(repeating: "a", count: 1000)).event
         precondition(event["type"] as? String == "status" && (event["message"] as? String)?.count == 240)
+        let traffic = TunnelTraffic(uploadBytes: 1234, downloadBytes: 5678, connectedAt: 1_700_000_000_000)
+        let decodedTraffic = try JSONDecoder().decode(TunnelTraffic.self, from: JSONEncoder().encode(traffic))
+        precondition(decodedTraffic == traffic)
+        let clampedTraffic = TunnelTraffic(uploadBytes: -5, downloadBytes: -10, connectedAt: -1)
+        precondition(clampedTraffic == .zero && clampedTraffic.map["uploadBytes"] as? Int64 == 0)
         print("Foundation preflight: native syntax, ordered parsing, member precedence, null resets, replaced and empty union values, scoped shapes, field-name folding, transports, TLS, ACME, implicit direct, opaque maps and existing contract checks passed.")
     }
 

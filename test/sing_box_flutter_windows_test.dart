@@ -735,4 +735,8 @@ void main() {
         applicationId: 'test.app', notificationTitle: 'Example');
     expect((await plugin.events.first as VpnStatus).isConnected, isTrue);
   });
+
+  test('Windows backend cleanly inherits zero getTraffic default', () async {
+    expect(await plugin.getTraffic(), const VpnTrafficStats.zero());
+  });
 }

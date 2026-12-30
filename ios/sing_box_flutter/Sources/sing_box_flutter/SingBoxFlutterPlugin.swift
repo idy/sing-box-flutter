@@ -84,7 +84,7 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
             initialize(arguments, result: result)
             return
         }
-        guard ["checkConfig", "requestPermission", "start", "stop", "getStatus"].contains(call.method) else {
+        guard ["checkConfig", "requestPermission", "start", "stop", "getStatus", "getTraffic"].contains(call.method) else {
             finish(result, FlutterMethodNotImplemented)
             return
         }
@@ -157,6 +157,9 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
         case "getStatus":
             refreshStatus()
             queryProviderStatus(result: result)
+        case "getTraffic":
+            refreshStatus()
+            queryProviderTraffic(result: result)
         default:
             finish(result, FlutterMethodNotImplemented)
         }
@@ -331,6 +334,30 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
                 self.emit(TunnelStatus(reply.state, message: reply.message))
             }
             self.finish(result, self.status.event)
+        }
+        do {
+            try session.sendProviderMessage(request) { data in DispatchQueue.main.async { complete(data) } }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { complete(nil) }
+        } catch { complete(nil) }
+    }
+
+    private func queryProviderTraffic(result: @escaping FlutterResult) {
+        guard !stopRequested, let manager, [.connected, .reasserting].contains(manager.connection.status),
+              let session = manager.connection as? NETunnelProviderSession,
+              let request = try? JSONSerialization.data(withJSONObject: ["version": 1, "command": "getTraffic"]) else {
+            finish(result, TunnelTraffic.zero.map)
+            return
+        }
+        var completed = false
+        let complete: (Data?) -> Void = { data in
+            guard !completed else { return }
+            completed = true
+            guard !self.stopRequested, [.connected, .reasserting].contains(manager.connection.status),
+                  let data, let reply = try? JSONDecoder().decode(TunnelTraffic.self, from: data) else {
+                self.finish(result, TunnelTraffic.zero.map)
+                return
+            }
+            self.finish(result, reply.map)
         }
         do {
             try session.sendProviderMessage(request) { data in DispatchQueue.main.async { complete(data) } }

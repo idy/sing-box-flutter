@@ -55,6 +55,9 @@ type mobileEngine interface {
 	Pause()
 	Wake()
 	NeedWIFIState() bool
+	TrafficUploadBytes() int64
+	TrafficDownloadBytes() int64
+	ConnectedAtMillis() int64
 }
 
 func NewCommandServer(handler CommandServerHandler, platform PlatformInterface) (*CommandServer, error) {
@@ -320,4 +323,40 @@ func (s *CommandServer) NeedWIFIState() bool {
 	s.operations.Lock()
 	defer s.operations.Unlock()
 	return !s.isClosed() && s.engine != nil && s.engine.NeedWIFIState()
+}
+
+func (s *CommandServer) activeEngine() mobileEngine {
+	s.state.Lock()
+	defer s.state.Unlock()
+	if s.closed {
+		return nil
+	}
+	return s.engine
+}
+
+// TrafficUploadBytes returns monotonic uplink bytes routed by the active
+// service, or 0 when disconnected or closed.
+func (s *CommandServer) TrafficUploadBytes() int64 {
+	if engine := s.activeEngine(); engine != nil {
+		return engine.TrafficUploadBytes()
+	}
+	return 0
+}
+
+// TrafficDownloadBytes returns monotonic downlink bytes routed by the active
+// service, or 0 when disconnected or closed.
+func (s *CommandServer) TrafficDownloadBytes() int64 {
+	if engine := s.activeEngine(); engine != nil {
+		return engine.TrafficDownloadBytes()
+	}
+	return 0
+}
+
+// ConnectedAtMillis returns the Unix epoch milliseconds when the active
+// service finished starting, or 0 when disconnected or closed.
+func (s *CommandServer) ConnectedAtMillis() int64 {
+	if engine := s.activeEngine(); engine != nil {
+		return engine.ConnectedAtMillis()
+	}
+	return 0
 }
