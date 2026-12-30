@@ -18,22 +18,31 @@ import (
 const lifecycleTestConfig = `{"route":{"final":"fixture"}}`
 
 type fakeMobileEngine struct {
-	ctx    context.Context
-	start  func() error
-	close  func() error
-	closed atomic.Int32
-	pauses atomic.Int32
-	wakes  atomic.Int32
+	ctx         context.Context
+	start       func() error
+	close       func() error
+	closed      atomic.Int32
+	pauses      atomic.Int32
+	wakes       atomic.Int32
+	upload      atomic.Int64
+	download    atomic.Int64
+	connectedAt atomic.Int64
 }
 
 func (e *fakeMobileEngine) Start() error {
 	if e.start != nil {
-		return e.start()
+		if err := e.start(); err != nil {
+			return err
+		}
+	}
+	if e.connectedAt.Load() == 0 {
+		e.connectedAt.Store(time.Now().UnixMilli())
 	}
 	return nil
 }
 func (e *fakeMobileEngine) Close() error {
 	e.closed.Add(1)
+	e.connectedAt.Store(0)
 	if e.close != nil {
 		return e.close()
 	}
@@ -57,6 +66,9 @@ func (e *fakeMobileEngine) NeedWIFIState() bool {
 	}
 	return true
 }
+func (e *fakeMobileEngine) TrafficUploadBytes() int64   { return e.upload.Load() }
+func (e *fakeMobileEngine) TrafficDownloadBytes() int64 { return e.download.Load() }
+func (e *fakeMobileEngine) ConnectedAtMillis() int64    { return e.connectedAt.Load() }
 
 func receive[T any](t *testing.T, channel <-chan T) T {
 	t.Helper()
@@ -345,6 +357,9 @@ func TestConcurrentLifecycleIsSerialized(t *testing.T) {
 				server.Pause()
 				server.Wake()
 				_ = server.NeedWIFIState()
+				_ = server.TrafficUploadBytes()
+				_ = server.TrafficDownloadBytes()
+				_ = server.ConnectedAtMillis()
 				_ = server.CloseService()
 			}
 		}()

@@ -149,6 +149,8 @@ internal object NativeRuntime {
 
     fun snapshot(): Map<String, String> = synchronized(lock) { status.toMap() }
 
+    fun traffic(): Map<String, Long> = service?.getTraffic() ?: SingBoxVpnService.ZERO_TRAFFIC
+
     fun publish(state: String, message: String? = null) = synchronized(lock) {
         status = statusEvent(state, message)
         val event = status.toMap()

@@ -5,6 +5,7 @@ import Libbox
 protocol UserTunService: AnyObject {
     func prepare(_ config: String) throws -> UserTunDNSPlan
     func activate(onDNSFailure: @escaping () -> Void) throws
+    func traffic() -> TunnelTraffic
     /// Permanent close is safe concurrently with preparation/activation, including
     /// before either phase has entered Go. It must wait for native teardown and
     /// preserve any failure on repeated calls; uncertain cleanup is not retried.
@@ -63,6 +64,18 @@ final class NativeUserTunService: UserTunService {
         // The plan came from the exact prepared Go configuration. In disabled
         // and manual-route mode it has no servers and performs no DNS writes.
         try dns.install(servers: value.servers, onFailure: onDNSFailure)
+    }
+
+    func traffic() -> TunnelTraffic {
+        lock.lock()
+        let active = !closed
+        lock.unlock()
+        guard active else { return .zero }
+        return TunnelTraffic(
+            uploadBytes: server.trafficUploadBytes(),
+            downloadBytes: server.trafficDownloadBytes(),
+            connectedAt: server.connectedAtMillis()
+        )
     }
 
     func close() throws {

@@ -107,6 +107,8 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
             case "getStatus": completionHandler?(try? JSONEncoder().encode(self.status))
             case "getVersion":
                 completionHandler?(try? JSONSerialization.data(withJSONObject: ["version": LibboxVersion()]))
+            case "getTraffic":
+                completionHandler?(try? JSONEncoder().encode(self.currentTraffic()))
             default: completionHandler?(self.messageError("unsupported"))
             }
         }
@@ -152,6 +154,19 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
         platform = nil
         reasserting = false
         return failed
+    }
+
+    private func currentTraffic() -> TunnelTraffic {
+        #if SINGBOX_SELECTABLE_CORE
+        guard status.state == "connected", let commandServer else { return .zero }
+        return TunnelTraffic(
+            uploadBytes: commandServer.trafficUploadBytes(),
+            downloadBytes: commandServer.trafficDownloadBytes(),
+            connectedAt: commandServer.connectedAtMillis()
+        )
+        #else
+        return .zero
+        #endif
     }
 
     private func setStatus(_ state: String, message: String? = nil) {

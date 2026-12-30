@@ -73,5 +73,16 @@ class MethodChannelSingBoxFlutter extends SingBoxFlutterPlatform {
   }
 
   @override
+  Future<VpnTrafficStats> getTraffic() async {
+    final value = await methodChannel.invokeMapMethod<Object?, Object?>(
+      'getTraffic',
+    );
+    if (value == null) {
+      return const VpnTrafficStats.zero();
+    }
+    return VpnTrafficStats.fromMap(value);
+  }
+
+  @override
   Stream<SingBoxEvent> get events => _events;
 }

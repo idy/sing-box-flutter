@@ -1,3 +1,10 @@
+## 0.3.2
+
+- Add `getTraffic()` returning `VpnTrafficStats` (`uploadBytes`, `downloadBytes`,
+  and `connectedAt`) backed by a lock-free router `ConnectionTracker` in
+  `native/mobile` across Android, iOS, and macOS (both Network Extension and
+  `user_tun` modes).
+
 ## 0.3.1
 
 - Support Swift Package Manager on iOS and macOS alongside CocoaPods.

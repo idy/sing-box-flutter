@@ -49,7 +49,7 @@ Add the dependency and a top-level feature selection to your **Flutter app's**
 
 ```yaml
 dependencies:
-  sing_box_flutter: ^0.3.1
+  sing_box_flutter: ^0.3.2
 
 sing_box_flutter:
   core:
@@ -232,6 +232,7 @@ if (await vpn.requestPermission()) {
 
 // start() acknowledges the request. Observe the stream for connection success.
 final current = await vpn.getStatus();
+final traffic = await vpn.getTraffic();
 final version = await vpn.getVersion();
 
 // Disconnect explicitly; disposing the Flutter UI does not own the native VPN.

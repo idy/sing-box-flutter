@@ -139,6 +139,58 @@ void main() {
       throwsFormatException,
     );
   });
+
+  test(
+      'traffic stats decode epoch millis, preserve equality, and fail bad types',
+      () {
+    const zero = VpnTrafficStats.zero();
+    expect(zero.uploadBytes, 0);
+    expect(zero.downloadBytes, 0);
+    expect(zero.connectedAt, isNull);
+    expect(VpnTrafficStats.fromMap(const {}), zero);
+    expect(
+      VpnTrafficStats.fromMap(const {
+        'uploadBytes': 0,
+        'downloadBytes': 0,
+        'connectedAt': 0,
+      }),
+      zero,
+    );
+
+    const epochMillis = 1700000000123;
+    final stats = VpnTrafficStats.fromMap(const {
+      'uploadBytes': 1024,
+      'downloadBytes': 8192,
+      'connectedAt': epochMillis,
+    });
+    final expected = VpnTrafficStats(
+      uploadBytes: 1024,
+      downloadBytes: 8192,
+      connectedAt: DateTime.fromMillisecondsSinceEpoch(
+        epochMillis,
+        isUtc: true,
+      ),
+    );
+    expect(stats, expected);
+    expect(stats.hashCode, expected.hashCode);
+    expect(stats.toString(), contains('1024'));
+    expect(stats.toString(), contains('8192'));
+
+    for (final malformed in [
+      const {'uploadBytes': -1},
+      const {'downloadBytes': '100'},
+      const {'connectedAt': -5},
+      const {'connectedAt': true},
+    ]) {
+      expect(() => VpnTrafficStats.fromMap(malformed), throwsFormatException);
+    }
+  });
+
+  test('legacy platform implementations default getTraffic to zero', () async {
+    final legacy = _LegacyPlatform();
+    SingBoxFlutterPlatform.instance = legacy;
+    expect(await plugin.getTraffic(), const VpnTrafficStats.zero());
+  });
 }
 
 // Intentionally uses the original signature: adding a named parameter to the

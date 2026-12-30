@@ -43,6 +43,7 @@ class SingBoxFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
             "start" -> "Could not start the native VPN."
             "stop" -> "Could not stop the native VPN."
             "getStatus" -> "Could not read native status."
+            "getTraffic" -> "Could not read native traffic statistics."
             else -> {
                 result.notImplemented()
                 return
@@ -69,7 +70,9 @@ class SingBoxFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
                         NativeRuntime.stop { NativeRuntime.main.post { result.success(null) } }
                         return@execute
                     }
-                    else -> NativeRuntime.snapshot()
+                    "getStatus" -> NativeRuntime.snapshot()
+                    "getTraffic" -> NativeRuntime.traffic()
+                    else -> null
                 }
                 NativeRuntime.main.post { result.success(value) }
             } catch (failure: NativeFailure) {
