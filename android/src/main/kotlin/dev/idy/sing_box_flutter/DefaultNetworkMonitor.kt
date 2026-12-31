@@ -230,7 +230,8 @@ internal class DefaultNetworkMonitor(private val service: SingBoxVpnService) {
         internal fun isUsablePhysicalNetwork(capabilities: NetworkCapabilities?): Boolean {
             if (capabilities == null) return false
             return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
         }
     }
 }

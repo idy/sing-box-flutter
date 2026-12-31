@@ -284,10 +284,14 @@ class SingBoxFlutterPluginTest {
                 shadowOf(it).addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             }
             val vpnCaps = ShadowNetworkCapabilities.newInstance().also {
+                shadowOf(it).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                shadowOf(it).removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 shadowOf(it).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 shadowOf(it).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
                 shadowOf(it).addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             }
+            assertFalse(vpnCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN))
+            assertTrue(vpnCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
 
             shadowCm.clearAllNetworks()
             shadowCm.addNetwork(wifi, wifiInfo)
@@ -302,6 +306,7 @@ class SingBoxFlutterPluginTest {
 
             // Losing cellular when only VPN remains must fall back to null (never the VPN).
             shadowCm.removeNetwork(wifi)
+            shadowCm.setNetworkCapabilities(wifi, null)
             assertNull(monitor.findFallbackNetwork(cellular))
         } finally {
             controller.destroy()
