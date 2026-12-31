@@ -10,6 +10,7 @@ import Foundation
 public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     private var eventSink: FlutterEventSink?
     private var observer: UUID?
+    private var logObserver: UUID?
 
     public static func register(with registrar: FlutterPluginRegistrar) {
         let instance = SingBoxFlutterPlugin()
@@ -21,12 +22,15 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
 
     deinit {
         if let observer { UserTunRuntime.shared.removeObserver(observer) }
+        if let logObserver { UserTunRuntime.shared.removeObserver(logObserver) }
     }
 
     public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
         eventSink = nil
         if let observer { UserTunRuntime.shared.removeObserver(observer) }
+        if let logObserver { UserTunRuntime.shared.removeObserver(logObserver) }
         observer = nil
+        logObserver = nil
     }
 
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -36,14 +40,18 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
     public func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
         eventSink = events
         if let observer { UserTunRuntime.shared.removeObserver(observer) }
+        if let logObserver { UserTunRuntime.shared.removeObserver(logObserver) }
         observer = UserTunRuntime.shared.addObserver { [weak self] status in self?.eventSink?(status.event) }
+        logObserver = UserTunRuntime.shared.addLogObserver { [weak self] payload in self?.eventSink?(payload) }
         return nil
     }
 
     public func onCancel(withArguments arguments: Any?) -> FlutterError? {
         eventSink = nil
         if let observer { UserTunRuntime.shared.removeObserver(observer) }
+        if let logObserver { UserTunRuntime.shared.removeObserver(logObserver) }
         observer = nil
+        logObserver = nil
         return nil
     }
 }

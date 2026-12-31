@@ -20,6 +20,14 @@ struct SharedStorageSmoke {
             precondition(loaded.sessionID == saved.sessionID)
             let attributes = try FileManager.default.attributesOfItem(atPath: storage.root.path)
             precondition((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o700)
+            try storage.resetLifecycleJournal(sessionID: saved.sessionID)
+            try storage.appendLifecycleEvent("sleep", sessionID: saved.sessionID)
+            try storage.appendLifecycleEvent("not_allowed_secret_token", sessionID: saved.sessionID)
+            try storage.appendLifecycleEvent("wake", sessionID: saved.sessionID)
+            try storage.appendLifecycleEvent("network_reset", sessionID: saved.sessionID)
+            let journal = storage.readLifecycleJournal()
+            precondition(journal?.sessionID == saved.sessionID && journal?.lastSeq == 3)
+            precondition(journal?.events.map(\.event) == ["sleep", "wake", "network_reset"])
         }
         var emptyLookupCalled = false
         do {

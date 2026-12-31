@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 	"github.com/sagernet/sing/service/pause"
@@ -23,15 +24,18 @@ import (
 )
 
 type boxEngine struct {
-	box         *box.Box
-	ctx         context.Context
-	pause       pause.Manager
-	tracker     *trafficTracker
-	connectedAt atomic.Int64
-	log         *os.File
-	logPath     string
-	closeOnce   sync.Once
-	closeErr    error
+	box           *box.Box
+	ctx           context.Context
+	pause         pause.Manager
+	pauseCallback *list.Element[pause.Callback]
+	tracker       *trafficTracker
+	started       atomic.Bool
+	connectedAt   atomic.Int64
+	logAccess     sync.Mutex
+	log           *os.File
+	logPath       string
+	closeOnce     sync.Once
+	closeErr      error
 }
 
 func newBoxEngine(ctx context.Context, platform PlatformInterface, options option.Options) (mobileEngine, error) {
@@ -85,6 +89,16 @@ func newBoxEngine(ctx context.Context, platform PlatformInterface, options optio
 	if router := engine.box.Router(); router != nil {
 		router.AppendTracker(engine.tracker)
 	}
+	if engine.pause != nil {
+		engine.pauseCallback = engine.pause.RegisterCallback(func(event int) {
+			switch event {
+			case pause.EventNetworkPause:
+				engine.event("network_paused")
+			case pause.EventNetworkWake:
+				engine.event("network_awake")
+			}
+		})
+	}
 	return engine, nil
 }
 
@@ -124,12 +138,16 @@ func privateLogPath(ctx context.Context, options *option.LogOptions) (string, er
 }
 
 func (e *boxEngine) event(event string) {
+	e.logAccess.Lock()
+	defer e.logAccess.Unlock()
 	if e.log != nil {
 		_, _ = e.log.WriteString(time.Now().UTC().Format(time.RFC3339) + " " + event + "\n")
 	}
 }
 
 func (e *boxEngine) openLog() error {
+	e.logAccess.Lock()
+	defer e.logAccess.Unlock()
 	if e.logPath == "" || e.log != nil {
 		return nil
 	}
@@ -180,6 +198,7 @@ func (e *boxEngine) Start() error {
 	if err != nil {
 		e.event("start failed")
 	} else {
+		e.started.Store(true)
 		e.connectedAt.Store(time.Now().UnixMilli())
 		e.event("started")
 	}
@@ -188,18 +207,25 @@ func (e *boxEngine) Start() error {
 
 func (e *boxEngine) Close() error {
 	e.closeOnce.Do(func() {
+		e.started.Store(false)
 		e.connectedAt.Store(0)
+		if e.pause != nil && e.pauseCallback != nil {
+			e.pause.UnregisterCallback(e.pauseCallback)
+			e.pauseCallback = nil
+		}
 		if e.box != nil {
 			e.closeErr = e.box.Close()
 		}
 		closeHistory(e.ctx)
 		e.event("stopped")
+		e.logAccess.Lock()
 		if e.log != nil {
 			if err := e.log.Close(); e.closeErr == nil {
 				e.closeErr = err
 			}
 			e.log = nil
 		}
+		e.logAccess.Unlock()
 	})
 	return e.closeErr
 }
@@ -210,14 +236,75 @@ func closeHistory(ctx context.Context) {
 	}
 }
 
-func (e *boxEngine) Pause() { e.box.CloseIdleConnections(); e.pause.DevicePause(); e.event("paused") }
+func (e *boxEngine) Pause() {
+	if e.started.Load() && e.box != nil {
+		e.box.CloseIdleConnections()
+	}
+	if e.pause != nil {
+		e.pause.DevicePause()
+	}
+	e.event("paused")
+}
 
 // Upstream ignores Wake on iOS and ends the pause from WakeNow/screen-state
 // reports. This binding has neither path: hosts call only Pause and Wake, and
-// Pause is unconditional, so Wake must end the device pause on every platform.
+// Pause is unconditional, so Wake must end the device pause on every platform
+// and reset network sockets/DNS for stale pre-sleep connections.
 // DeviceWake is a no-op when the device is not paused.
-func (e *boxEngine) Wake()               { e.pause.DeviceWake(); e.event("awake") }
-func (e *boxEngine) NeedWIFIState() bool { return e.box.Network().NeedWIFIState() }
+func (e *boxEngine) Wake() {
+	if e.pause != nil {
+		e.pause.DeviceWake()
+	}
+	_ = e.ResetNetwork()
+	e.event("awake")
+}
+
+func (e *boxEngine) ResetNetwork() error {
+	if e.started.Load() && e.box != nil {
+		if network := e.box.Network(); network != nil {
+			ctx := e.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			network.ResetNetwork(ctx)
+		}
+	}
+	e.event("network_reset")
+	return nil
+}
+
+func (e *boxEngine) NeedWIFIState() bool {
+	if e.box == nil || e.box.Network() == nil {
+		return false
+	}
+	return e.box.Network().NeedWIFIState()
+}
+
+func (e *boxEngine) IsNetworkPaused() bool {
+	return e.pause != nil && e.pause.IsNetworkPaused()
+}
+
+func (e *boxEngine) IsDevicePaused() bool {
+	return e.pause != nil && e.pause.IsDevicePaused()
+}
+
+func (e *boxEngine) DefaultInterfaceName() string {
+	if !e.started.Load() || e.box == nil {
+		return ""
+	}
+	network := e.box.Network()
+	if network == nil {
+		return ""
+	}
+	monitor := network.InterfaceMonitor()
+	if monitor == nil {
+		return ""
+	}
+	if current := monitor.DefaultInterface(); current != nil {
+		return current.Name
+	}
+	return ""
+}
 
 func (e *boxEngine) TrafficUploadBytes() int64 {
 	if e.tracker == nil {

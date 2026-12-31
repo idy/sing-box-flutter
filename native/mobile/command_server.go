@@ -54,7 +54,11 @@ type mobileEngine interface {
 	Close() error
 	Pause()
 	Wake()
+	ResetNetwork() error
 	NeedWIFIState() bool
+	IsNetworkPaused() bool
+	IsDevicePaused() bool
+	DefaultInterfaceName() string
 	TrafficUploadBytes() int64
 	TrafficDownloadBytes() int64
 	ConnectedAtMillis() int64
@@ -319,6 +323,20 @@ func (s *CommandServer) Wake() {
 	}
 }
 
+// ResetNetwork resets active sockets, endpoints, and DNS transports on the
+// active service. It is a no-op when disconnected and fails after Close.
+func (s *CommandServer) ResetNetwork() error {
+	s.operations.Lock()
+	defer s.operations.Unlock()
+	if s.isClosed() {
+		return errors.New("mobile core is closed")
+	}
+	if s.engine == nil {
+		return nil
+	}
+	return s.engine.ResetNetwork()
+}
+
 func (s *CommandServer) NeedWIFIState() bool {
 	s.operations.Lock()
 	defer s.operations.Unlock()
@@ -332,6 +350,33 @@ func (s *CommandServer) activeEngine() mobileEngine {
 		return nil
 	}
 	return s.engine
+}
+
+// IsNetworkPaused reports whether the active service is paused waiting for a
+// physical network interface. Returns false when disconnected or closed.
+func (s *CommandServer) IsNetworkPaused() bool {
+	if engine := s.activeEngine(); engine != nil {
+		return engine.IsNetworkPaused()
+	}
+	return false
+}
+
+// IsDevicePaused reports whether the active service is paused for device sleep
+// or idle mode. Returns false when disconnected or closed.
+func (s *CommandServer) IsDevicePaused() bool {
+	if engine := s.activeEngine(); engine != nil {
+		return engine.IsDevicePaused()
+	}
+	return false
+}
+
+// DefaultInterfaceName returns the active service's current physical default
+// interface name, or empty string when unavailable, disconnected, or closed.
+func (s *CommandServer) DefaultInterfaceName() string {
+	if engine := s.activeEngine(); engine != nil {
+		return engine.DefaultInterfaceName()
+	}
+	return ""
 }
 
 // TrafficUploadBytes returns monotonic uplink bytes routed by the active

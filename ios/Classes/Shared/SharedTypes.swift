@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import CoreFoundation
 import Foundation
 
 struct TunnelFailure: LocalizedError {
@@ -19,17 +20,246 @@ struct TunnelStatus: Codable {
     let state: String
     let message: String?
     let sessionID: String?
+    let status: String?
+    let networkPaused: Bool?
+    let devicePaused: Bool?
+    let defaultInterface: String?
 
-    init(_ state: String, message: String? = nil, sessionID: String? = nil) {
+    init(
+        _ state: String,
+        message: String? = nil,
+        sessionID: String? = nil,
+        status: String? = nil,
+        networkPaused: Bool? = nil,
+        devicePaused: Bool? = nil,
+        defaultInterface: String? = nil
+    ) {
         self.state = state
         self.message = message.map { String($0.prefix(240)) }
         self.sessionID = sessionID
+        self.status = status
+        self.networkPaused = networkPaused
+        self.devicePaused = devicePaused
+        self.defaultInterface = Self.sanitizeInterfaceName(defaultInterface)
+    }
+
+    static func sanitizeInterfaceName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        if raw.isEmpty { return "" }
+        guard raw.count <= 64 else { return "" }
+        for scalar in raw.unicodeScalars {
+            let value = scalar.value
+            let allowed = (value >= 0x30 && value <= 0x39)
+                || (value >= 0x41 && value <= 0x5A)
+                || (value >= 0x61 && value <= 0x7A)
+                || value == 0x5F || value == 0x2D || value == 0x2E || value == 0x3A
+            if !allowed { return "" }
+        }
+        return raw
     }
 
     var event: [String: Any] {
         var value: [String: Any] = ["type": "status", "state": state]
         if let message { value["message"] = message }
+        if let status { value["status"] = status }
+        if let networkPaused { value["networkPaused"] = networkPaused }
+        if let defaultInterface = Self.sanitizeInterfaceName(defaultInterface), !defaultInterface.isEmpty {
+            value["defaultInterface"] = defaultInterface
+        }
         return value
+    }
+}
+
+struct TunnelLifecycleEvent: Codable, Equatable {
+    let seq: Int64
+    let event: String
+
+    static let allowedEvents: Set<String> = [
+        "default_interface_changed",
+        "sleep",
+        "wake",
+        "network_reset",
+        "network_paused",
+    ]
+
+    var logEvent: [String: Any] {
+        ["type": "log", "level": "info", "message": event]
+    }
+}
+
+struct TunnelLifecycleJournal: Codable, Equatable {
+    static let maxEntries = 32
+
+    let sessionID: String?
+    let lastSeq: Int64
+    let events: [TunnelLifecycleEvent]
+}
+
+enum DarwinLifecycleNotifier {
+    static func notificationName(forAppGroup appGroup: String) -> String {
+        let sanitized = appGroup.unicodeScalars.map { scalar -> String in
+            let value = scalar.value
+            let allowed = (value >= 0x30 && value <= 0x39)
+                || (value >= 0x41 && value <= 0x5A)
+                || (value >= 0x61 && value <= 0x7A)
+                || value == 0x2E || value == 0x2D || value == 0x5F
+            return allowed ? String(scalar) : "_"
+        }.joined()
+        return "dev.idy.sing_box_flutter.lifecycle.\(sanitized)"
+    }
+
+    static func post(name: String) {
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        CFNotificationCenterPostNotification(center, CFNotificationName(name as CFString), nil, nil, true)
+    }
+}
+
+final class DarwinLifecycleObserver {
+    private static let lock = NSLock()
+    private static let observerToken = NSObject()
+    private static var handlers: [String: [UUID: () -> Void]] = [:]
+
+    private let name: String
+    private let token = UUID()
+
+    init(name: String, handler: @escaping () -> Void) {
+        self.name = name
+        Self.lock.lock()
+        let needsRegister = Self.handlers[name]?.isEmpty ?? true
+        Self.handlers[name, default: [:]][token] = handler
+        Self.lock.unlock()
+        if needsRegister {
+            let center = CFNotificationCenterGetDarwinNotifyCenter()
+            CFNotificationCenterAddObserver(
+                center,
+                Unmanaged.passUnretained(Self.observerToken).toOpaque(),
+                Self.callback,
+                name as CFString,
+                nil,
+                .deliverImmediately
+            )
+        }
+    }
+
+    func invalidate() {
+        Self.lock.lock()
+        Self.handlers[name]?.removeValue(forKey: token)
+        let isEmpty = Self.handlers[name]?.isEmpty ?? true
+        if isEmpty {
+            Self.handlers.removeValue(forKey: name)
+        }
+        Self.lock.unlock()
+        if isEmpty {
+            let center = CFNotificationCenterGetDarwinNotifyCenter()
+            CFNotificationCenterRemoveObserver(
+                center,
+                Unmanaged.passUnretained(Self.observerToken).toOpaque(),
+                CFNotificationName(name as CFString),
+                nil
+            )
+        }
+    }
+
+    deinit {
+        invalidate()
+    }
+
+    private static let callback: CFNotificationCallback = { _, _, cfName, _, _ in
+        guard let cfName else { return }
+        let name = cfName.rawValue as String
+        DarwinLifecycleObserver.lock.lock()
+        let callbacks = DarwinLifecycleObserver.handlers[name].map { Array($0.values) } ?? []
+        DarwinLifecycleObserver.lock.unlock()
+        for callback in callbacks {
+            callback()
+        }
+    }
+}
+
+/// Pure, Foundation-only policy for Apple Network Extension interface selection,
+/// DNS cache clear debouncing, and provider status resolution.
+enum ApplePathPolicy {
+    enum PathStatus: Equatable {
+        case satisfied
+        case requiresConnection
+        case unsatisfied
+    }
+
+    struct PathInterface: Equatable {
+        let name: String
+        let index: Int32
+    }
+
+    static let defaultDNSCacheDebounceInterval: TimeInterval = 1.5
+
+    static func isUsable(_ status: PathStatus) -> Bool {
+        status == .satisfied || status == .requiresConnection
+    }
+
+    static func isVirtualTunnelInterface(_ name: String, ownInterfaces: Set<String>) -> Bool {
+        ownInterfaces.contains(name) || name.hasPrefix("utun")
+    }
+
+    static func filterPhysicalInterfaces(
+        status: PathStatus,
+        availableInterfaces: [PathInterface],
+        ownInterfaces: Set<String>
+    ) -> [PathInterface] {
+        guard isUsable(status) else { return [] }
+        return availableInterfaces.filter { !isVirtualTunnelInterface($0.name, ownInterfaces: ownInterfaces) }
+    }
+
+    static func selectPhysicalInterface(
+        status: PathStatus,
+        availableInterfaces: [PathInterface],
+        ownInterfaces: Set<String>
+    ) -> PathInterface? {
+        filterPhysicalInterfaces(
+            status: status,
+            availableInterfaces: availableInterfaces,
+            ownInterfaces: ownInterfaces
+        ).first
+    }
+
+    static func shouldClearDNSCache(
+        previousNonEmptyInterface: String,
+        nextInterface: String,
+        wasPaused: Bool
+    ) -> Bool {
+        guard !nextInterface.isEmpty else { return false }
+        if !previousNonEmptyInterface.isEmpty && previousNonEmptyInterface != nextInterface {
+            return true
+        }
+        return wasPaused && !previousNonEmptyInterface.isEmpty
+    }
+
+    static func shouldAllowDebouncedAction(
+        lastActionTime: TimeInterval,
+        now: TimeInterval,
+        minimumInterval: TimeInterval = defaultDNSCacheDebounceInterval
+    ) -> Bool {
+        now - lastActionTime >= minimumInterval
+    }
+
+    static func resolveProviderStatus(
+        osIsConnected: Bool,
+        stopRequested: Bool,
+        reply: TunnelStatus?,
+        failed: Bool
+    ) -> TunnelStatus? {
+        guard !stopRequested, osIsConnected else { return nil }
+        if !failed, let reply,
+           ["disconnected", "connecting", "connected", "disconnecting", "error"].contains(reply.state) {
+            return TunnelStatus(
+                reply.state,
+                message: reply.message,
+                status: reply.status,
+                networkPaused: reply.networkPaused,
+                devicePaused: reply.devicePaused,
+                defaultInterface: reply.defaultInterface
+            )
+        }
+        return TunnelStatus("error", message: "The VPN extension is unresponsive.")
     }
 }
 

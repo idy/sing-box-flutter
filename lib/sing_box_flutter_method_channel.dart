@@ -84,5 +84,9 @@ class MethodChannelSingBoxFlutter extends SingBoxFlutterPlatform {
   }
 
   @override
+  Future<void> resetNetwork() =>
+      methodChannel.invokeMethod<void>('resetNetwork');
+
+  @override
   Stream<SingBoxEvent> get events => _events;
 }

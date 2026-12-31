@@ -13,6 +13,11 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 )
 
+const (
+	defaultAppleNetworkExtensionMemoryLimit = 50 * 1024 * 1024
+	defaultAppleNetworkExtensionGCPercent   = 50
+)
+
 var (
 	setupAccess      sync.RWMutex
 	sBasePath        string
@@ -63,16 +68,24 @@ func Setup(options *SetupOptions) error {
 	setupAccess.Unlock()
 	// A Go heap budget is sufficient here; no daemon OOM recorder/service is
 	// installed. The host controls the lifetime of the Network Extension.
-	if options.OomKillerEnabled {
-		budget := options.OomMemoryLimit
-		if budget == 0 && C.IsIos {
-			budget = 50 * 1024 * 1024
-		}
-		if budget > 0 {
-			debug.SetMemoryLimit(budget / 5 * 4)
-		}
-	}
+	applyMemoryPolicy(C.IsIos, options.OomKillerEnabled, options.OomMemoryLimit)
 	return nil
+}
+
+func applyMemoryPolicy(isIOS bool, oomKillerEnabled bool, oomMemoryLimit int64) {
+	if !oomKillerEnabled {
+		return
+	}
+	budget := oomMemoryLimit
+	if budget == 0 && isIOS {
+		budget = defaultAppleNetworkExtensionMemoryLimit
+	}
+	if isIOS {
+		debug.SetGCPercent(defaultAppleNetworkExtensionGCPercent)
+	}
+	if budget > 0 {
+		debug.SetMemoryLimit(budget / 5 * 4)
+	}
 }
 
 func Version() string { return C.Version }

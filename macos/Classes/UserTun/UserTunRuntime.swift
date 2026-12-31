@@ -59,6 +59,7 @@ final class UserTunRuntime {
     private var teardownFailure: TunnelFailure?
     private var status = TunnelStatus("disconnected")
     private var observers: [UUID: (TunnelStatus) -> Void] = [:]
+    private var logObservers: [UUID: ([String: Any]) -> Void] = [:]
 
     init(dependencies: Dependencies) { self.dependencies = dependencies }
 
@@ -72,7 +73,20 @@ final class UserTunRuntime {
         return token
     }
 
-    func removeObserver(_ token: UUID) { queue.async { self.observers.removeValue(forKey: token) } }
+    func addLogObserver(_ observer: @escaping ([String: Any]) -> Void) -> UUID {
+        let token = UUID()
+        queue.async {
+            self.logObservers[token] = observer
+        }
+        return token
+    }
+
+    func removeObserver(_ token: UUID) {
+        queue.async {
+            self.observers.removeValue(forKey: token)
+            self.logObservers.removeValue(forKey: token)
+        }
+    }
 
     func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         queue.async {
@@ -84,7 +98,7 @@ final class UserTunRuntime {
                     self.reply(result)
                     return
                 }
-                guard ["checkConfig", "requestPermission", "start", "stop", "getStatus", "getTraffic"].contains(call.method) else {
+                guard ["checkConfig", "requestPermission", "start", "stop", "getStatus", "getTraffic", "resetNetwork"].contains(call.method) else {
                     self.reply(result, FlutterMethodNotImplemented)
                     return
                 }
@@ -99,6 +113,23 @@ final class UserTunRuntime {
                         traffic = .zero
                     }
                     self.reply(result, traffic.map)
+                case "resetNetwork":
+                    guard let current = self.session, current.phase == .connected else {
+                        self.reply(result)
+                        return
+                    }
+                    self.workers.async {
+                        var failure: TunnelFailure?
+                        do { try current.service.resetNetwork() }
+                        catch { failure = error as? TunnelFailure ?? TunnelFailure(code: "reset_network_failed", message: "The macOS user_tun service could not reset the network.") }
+                        let outcome = failure
+                        self.queue.async {
+                            if outcome == nil {
+                                self.emitLog("network_reset")
+                            }
+                            self.reply(result, failure: outcome)
+                        }
+                    }
                 case "requestPermission": self.reply(result, self.dependencies.isPrivileged())
                 case "checkConfig":
                     guard let config = arguments["config"] as? String, !config.isEmpty else { throw TunnelFailure.invalidArguments }
@@ -286,6 +317,13 @@ final class UserTunRuntime {
         self.status = status
         let listeners = Array(observers.values)
         DispatchQueue.main.async { listeners.forEach { $0(status) } }
+    }
+
+    private func emitLog(_ event: String) {
+        guard TunnelLifecycleEvent.allowedEvents.contains(event) else { return }
+        let payload: [String: Any] = ["type": "log", "level": "info", "message": event]
+        let listeners = Array(logObservers.values)
+        DispatchQueue.main.async { listeners.forEach { $0(payload) } }
     }
 
     static let missingTun = TunnelFailure(code: "missing_tun", message: "The configuration must start a TUN inbound in the macOS user_tun backend.")

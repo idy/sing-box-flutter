@@ -120,6 +120,13 @@ class SingBoxFlutter {
   Future<VpnTrafficStats> getTraffic() =>
       SingBoxFlutterPlatform.instance.getTraffic();
 
+  /// Resets active network sockets, endpoints, and DNS caches for the active
+  /// native tunnel.
+  ///
+  /// Completes as a no-op when disconnected or on backends that manage
+  /// network recovery automatically.
+  Future<void> resetNetwork() => SingBoxFlutterPlatform.instance.resetNetwork();
+
   /// Broadcast native events. Each new native subscription receives its status.
   Stream<SingBoxEvent> get events => SingBoxFlutterPlatform.instance.events;
 

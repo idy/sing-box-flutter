@@ -98,13 +98,17 @@ void main() {
     expect(calls, isEmpty);
   });
 
-  test('permission, start and explicit stop are separate operations', () async {
+  test(
+      'permission, start, resetNetwork and explicit stop are separate operations',
+      () async {
     expect(await plugin.requestPermission(), isTrue);
     await plugin.start(config: '{"inbounds":[]}', name: 'Example');
+    await plugin.resetNetwork();
     await plugin.stop();
     expect(calls.map((call) => call.method), [
       'requestPermission',
       'start',
+      'resetNetwork',
       'stop',
     ]);
     expect(calls[1].arguments, {
@@ -113,7 +117,8 @@ void main() {
     });
   });
 
-  test('status parsing preserves each native lifecycle state', () {
+  test('status parsing preserves each native lifecycle state and health fields',
+      () {
     for (final state in VpnConnectionState.values) {
       final status = SingBoxEvent.fromMap({
         'type': 'status',
@@ -121,6 +126,47 @@ void main() {
       }) as VpnStatus;
       expect(status.state, state);
       expect(status.isConnected, state == VpnConnectionState.connected);
+      expect(status.networkPaused, isFalse);
+      expect(status.defaultInterface, isNull);
+    }
+
+    final enriched = VpnStatus.fromMap({
+      'type': 'status',
+      'state': 'connected',
+      'networkPaused': true,
+      'defaultInterface': 'pdp_ip0',
+    });
+    expect(enriched.isConnected, isTrue);
+    expect(enriched.networkPaused, isTrue);
+    expect(enriched.defaultInterface, 'pdp_ip0');
+
+    final emptyIface = VpnStatus.fromMap({
+      'type': 'status',
+      'state': 'connected',
+      'networkPaused': false,
+      'defaultInterface': '',
+    });
+    expect(emptyIface.defaultInterface, isNull);
+  });
+
+  test('sanitized lifecycle log events decode cleanly without breaking status',
+      () {
+    for (final message in const [
+      'default_interface_changed',
+      'sleep',
+      'wake',
+      'network_reset',
+      'network_paused',
+    ]) {
+      final event = SingBoxEvent.fromMap({
+        'type': 'log',
+        'level': 'info',
+        'message': message,
+      });
+      expect(event, isA<SingBoxLog>());
+      final log = event as SingBoxLog;
+      expect(log.level, 'info');
+      expect(log.message, message);
     }
   });
 
@@ -136,6 +182,14 @@ void main() {
     );
     expect(
       () => VpnStatus.fromMap({'state': 'connected', 'message': 1}),
+      throwsFormatException,
+    );
+    expect(
+      () => VpnStatus.fromMap({'state': 'connected', 'networkPaused': 'yes'}),
+      throwsFormatException,
+    );
+    expect(
+      () => VpnStatus.fromMap({'state': 'connected', 'defaultInterface': 42}),
       throwsFormatException,
     );
   });
@@ -186,10 +240,13 @@ void main() {
     }
   });
 
-  test('legacy platform implementations default getTraffic to zero', () async {
+  test(
+      'legacy platform implementations default getTraffic to zero and resetNetwork to no-op',
+      () async {
     final legacy = _LegacyPlatform();
     SingBoxFlutterPlatform.instance = legacy;
     expect(await plugin.getTraffic(), const VpnTrafficStats.zero());
+    await plugin.resetNetwork();
   });
 }
 

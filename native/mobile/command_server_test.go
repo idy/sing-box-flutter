@@ -18,15 +18,20 @@ import (
 const lifecycleTestConfig = `{"route":{"final":"fixture"}}`
 
 type fakeMobileEngine struct {
-	ctx         context.Context
-	start       func() error
-	close       func() error
-	closed      atomic.Int32
-	pauses      atomic.Int32
-	wakes       atomic.Int32
-	upload      atomic.Int64
-	download    atomic.Int64
-	connectedAt atomic.Int64
+	ctx              context.Context
+	start            func() error
+	close            func() error
+	resetNetwork     func() error
+	closed           atomic.Int32
+	pauses           atomic.Int32
+	wakes            atomic.Int32
+	networkResets    atomic.Int32
+	networkPaused    atomic.Bool
+	devicePaused     atomic.Bool
+	defaultInterface atomic.Value
+	upload           atomic.Int64
+	download         atomic.Int64
+	connectedAt      atomic.Int64
 }
 
 func (e *fakeMobileEngine) Start() error {
@@ -60,11 +65,29 @@ func (e *fakeMobileEngine) Wake() {
 	}
 	e.wakes.Add(1)
 }
+func (e *fakeMobileEngine) ResetNetwork() error {
+	if e.closed.Load() != 0 {
+		panic("reset network after close")
+	}
+	e.networkResets.Add(1)
+	if e.resetNetwork != nil {
+		return e.resetNetwork()
+	}
+	return nil
+}
 func (e *fakeMobileEngine) NeedWIFIState() bool {
 	if e.closed.Load() != 0 {
 		panic("query after close")
 	}
 	return true
+}
+func (e *fakeMobileEngine) IsNetworkPaused() bool { return e.networkPaused.Load() }
+func (e *fakeMobileEngine) IsDevicePaused() bool  { return e.devicePaused.Load() }
+func (e *fakeMobileEngine) DefaultInterfaceName() string {
+	if name, ok := e.defaultInterface.Load().(string); ok {
+		return name
+	}
+	return ""
 }
 func (e *fakeMobileEngine) TrafficUploadBytes() int64   { return e.upload.Load() }
 func (e *fakeMobileEngine) TrafficDownloadBytes() int64 { return e.download.Load() }
@@ -108,7 +131,11 @@ func TestCloseCancelsStartupAndIsFinal(t *testing.T) {
 	}
 	server.Pause()
 	server.Wake()
-	if server.NeedWIFIState() || engine.pauses.Load() != 0 || engine.wakes.Load() != 0 {
+	if err := server.ResetNetwork(); err == nil || err.Error() != "mobile core is closed" {
+		t.Fatalf("closed server accepted ResetNetwork: %v", err)
+	}
+	if server.NeedWIFIState() || server.IsNetworkPaused() || server.IsDevicePaused() || server.DefaultInterfaceName() != "" ||
+		engine.pauses.Load() != 0 || engine.wakes.Load() != 0 || engine.networkResets.Load() != 0 {
 		t.Fatal("closed server used its engine")
 	}
 }
@@ -356,7 +383,11 @@ func TestConcurrentLifecycleIsSerialized(t *testing.T) {
 				_ = server.StartOrReloadService(lifecycleTestConfig, nil)
 				server.Pause()
 				server.Wake()
+				_ = server.ResetNetwork()
 				_ = server.NeedWIFIState()
+				_ = server.IsNetworkPaused()
+				_ = server.IsDevicePaused()
+				_ = server.DefaultInterfaceName()
 				_ = server.TrafficUploadBytes()
 				_ = server.TrafficDownloadBytes()
 				_ = server.ConnectedAtMillis()
@@ -372,5 +403,55 @@ func TestConcurrentLifecycleIsSerialized(t *testing.T) {
 		if engine.closed.Load() != 1 {
 			t.Fatal("engine was leaked or closed twice")
 		}
+	}
+}
+
+func TestCommandServerResetNetworkAndHealthLifecycle(t *testing.T) {
+	var engines []*fakeMobileEngine
+	server := &CommandServer{newEngine: func(context.Context, PlatformInterface, option.Options) (mobileEngine, error) {
+		engine := &fakeMobileEngine{}
+		engines = append(engines, engine)
+		return engine, nil
+	}}
+	defer server.Close()
+
+	// Idle server: ResetNetwork is a safe no-op and health reports defaults.
+	if err := server.ResetNetwork(); err != nil {
+		t.Fatalf("idle ResetNetwork returned error: %v", err)
+	}
+	if server.IsNetworkPaused() || server.IsDevicePaused() || server.DefaultInterfaceName() != "" {
+		t.Fatal("idle server reported active health state")
+	}
+
+	if err := server.StartOrReloadService(lifecycleTestConfig, nil); err != nil {
+		t.Fatal(err)
+	}
+	engine := engines[0]
+	engine.networkPaused.Store(true)
+	engine.devicePaused.Store(true)
+	engine.defaultInterface.Store("pdp_ip0")
+	if !server.IsNetworkPaused() || !server.IsDevicePaused() || server.DefaultInterfaceName() != "pdp_ip0" {
+		t.Fatal("CommandServer did not forward active engine health state")
+	}
+	if err := server.ResetNetwork(); err != nil {
+		t.Fatalf("active ResetNetwork failed: %v", err)
+	}
+	if engine.networkResets.Load() != 1 {
+		t.Fatalf("networkResets = %d, want 1", engine.networkResets.Load())
+	}
+
+	if err := server.CloseService(); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.ResetNetwork(); err != nil {
+		t.Fatalf("stopped ResetNetwork failed: %v", err)
+	}
+	if engine.networkResets.Load() != 1 || server.IsNetworkPaused() || server.IsDevicePaused() || server.DefaultInterfaceName() != "" {
+		t.Fatal("stopped server retained engine state")
+	}
+
+	server.Close()
+	if err := server.ResetNetwork(); err == nil || err.Error() != "mobile core is closed" {
+		t.Fatalf("closed ResetNetwork = %v, want mobile core is closed", err)
 	}
 }
