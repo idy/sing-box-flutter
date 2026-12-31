@@ -54,6 +54,13 @@ abstract class SingBoxFlutterPlatform extends PlatformInterface {
   /// Returns [VpnTrafficStats.zero] when disconnected or unsupported.
   Future<VpnTrafficStats> getTraffic() async => const VpnTrafficStats.zero();
 
+  /// Resets active network sockets, endpoints, and DNS caches for the active
+  /// native VPN tunnel.
+  ///
+  /// Completes as a no-op when disconnected or on backends that manage
+  /// network recovery automatically.
+  Future<void> resetNetwork() async {}
+
   /// Broadcast native status and diagnostic events.
   Stream<SingBoxEvent> get events => throw UnimplementedError('events');
 }

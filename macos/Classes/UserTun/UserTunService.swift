@@ -6,6 +6,7 @@ protocol UserTunService: AnyObject {
     func prepare(_ config: String) throws -> UserTunDNSPlan
     func activate(onDNSFailure: @escaping () -> Void) throws
     func traffic() -> TunnelTraffic
+    func resetNetwork() throws
     /// Permanent close is safe concurrently with preparation/activation, including
     /// before either phase has entered Go. It must wait for native teardown and
     /// preserve any failure on repeated calls; uncertain cleanup is not retried.
@@ -76,6 +77,15 @@ final class NativeUserTunService: UserTunService {
             downloadBytes: server.trafficDownloadBytes(),
             connectedAt: server.connectedAtMillis()
         )
+    }
+
+    func resetNetwork() throws {
+        lock.lock()
+        let active = !closed
+        lock.unlock()
+        guard active else { return }
+        do { try server.resetNetwork() }
+        catch { throw TunnelFailure(code: "reset_network_failed", message: "The macOS user_tun service could not reset the network.") }
     }
 
     func close() throws {

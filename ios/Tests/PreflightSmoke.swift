@@ -67,7 +67,94 @@ struct PreflightSmoke {
         precondition(decodedTraffic == traffic)
         let clampedTraffic = TunnelTraffic(uploadBytes: -5, downloadBytes: -10, connectedAt: -1)
         precondition(clampedTraffic == .zero && clampedTraffic.map["uploadBytes"] as? Int64 == 0)
+        try pathAndLifecycleChecks()
         print("Foundation preflight: native syntax, ordered parsing, member precedence, null resets, replaced and empty union values, scoped shapes, field-name folding, transports, TLS, ACME, implicit direct, opaque maps and existing contract checks passed.")
+    }
+
+    private static func pathAndLifecycleChecks() throws {
+        // Virtual tunnel interfaces (utun* and registered ownInterfaces) are excluded.
+        let owned: Set<String> = ["custom-tun0"]
+        let mixed: [ApplePathPolicy.PathInterface] = [
+            .init(name: "utun3", index: 12),
+            .init(name: "custom-tun0", index: 13),
+            .init(name: "pdp_ip0", index: 7),
+            .init(name: "en0", index: 5),
+        ]
+        // Cellular handoff with .requiresConnection must select pdp_ip0 rather than collapsing to nil/("", -1).
+        let cellularHandoff = ApplePathPolicy.selectPhysicalInterface(
+            status: .requiresConnection,
+            availableInterfaces: mixed,
+            ownInterfaces: owned
+        )
+        precondition(cellularHandoff == .init(name: "pdp_ip0", index: 7))
+        let filteredRequires = ApplePathPolicy.filterPhysicalInterfaces(
+            status: .requiresConnection,
+            availableInterfaces: mixed,
+            ownInterfaces: owned
+        )
+        precondition(filteredRequires.map(\.name) == ["pdp_ip0", "en0"])
+
+        // .unsatisfied or only virtual interfaces must collapse to nil/empty.
+        precondition(ApplePathPolicy.selectPhysicalInterface(
+            status: .unsatisfied,
+            availableInterfaces: mixed,
+            ownInterfaces: owned
+        ) == nil)
+        precondition(ApplePathPolicy.filterPhysicalInterfaces(
+            status: .unsatisfied,
+            availableInterfaces: mixed,
+            ownInterfaces: owned
+        ).isEmpty)
+        precondition(ApplePathPolicy.selectPhysicalInterface(
+            status: .satisfied,
+            availableInterfaces: [.init(name: "utun0", index: 4), .init(name: "custom-tun0", index: 13)],
+            ownInterfaces: owned
+        ) == nil)
+
+        // DNS cache flush triggers on interface switch or offline recovery, and debounces within 1.5s.
+        precondition(!ApplePathPolicy.shouldClearDNSCache(previousNonEmptyInterface: "", nextInterface: "en0", wasPaused: false))
+        precondition(!ApplePathPolicy.shouldClearDNSCache(previousNonEmptyInterface: "en0", nextInterface: "en0", wasPaused: false))
+        precondition(ApplePathPolicy.shouldClearDNSCache(previousNonEmptyInterface: "en0", nextInterface: "pdp_ip0", wasPaused: false))
+        precondition(ApplePathPolicy.shouldClearDNSCache(previousNonEmptyInterface: "en0", nextInterface: "en0", wasPaused: true))
+        precondition(!ApplePathPolicy.shouldClearDNSCache(previousNonEmptyInterface: "en0", nextInterface: "", wasPaused: false))
+        precondition(ApplePathPolicy.shouldAllowDebouncedAction(lastActionTime: -.infinity, now: 10.0))
+        precondition(!ApplePathPolicy.shouldAllowDebouncedAction(lastActionTime: 10.0, now: 11.49))
+        precondition(ApplePathPolicy.shouldAllowDebouncedAction(lastActionTime: 10.0, now: 11.5))
+
+        // Provider status resolution surfaces dead/unresponsive extensions while connected,
+        // preserves truthful paused/stopped states, and respects OS disconnects.
+        let unresponsive = ApplePathPolicy.resolveProviderStatus(osIsConnected: true, stopRequested: false, reply: nil, failed: true)
+        precondition(unresponsive?.state == "error" && unresponsive?.message == "The VPN extension is unresponsive.")
+        let stoppedInExt = ApplePathPolicy.resolveProviderStatus(
+            osIsConnected: true,
+            stopRequested: false,
+            reply: TunnelStatus("disconnected", message: "The tunnel engine is no longer running.", status: "disconnected", networkPaused: false, defaultInterface: ""),
+            failed: false
+        )
+        precondition(stoppedInExt?.state == "disconnected")
+        let pausedInExt = ApplePathPolicy.resolveProviderStatus(
+            osIsConnected: true,
+            stopRequested: false,
+            reply: TunnelStatus("connected", status: "network_paused", networkPaused: true, defaultInterface: ""),
+            failed: false
+        )
+        precondition(pausedInExt?.state == "connected" && pausedInExt?.networkPaused == true && pausedInExt?.status == "network_paused")
+        precondition(ApplePathPolicy.resolveProviderStatus(osIsConnected: false, stopRequested: false, reply: nil, failed: true) == nil)
+        precondition(ApplePathPolicy.resolveProviderStatus(osIsConnected: true, stopRequested: true, reply: nil, failed: true) == nil)
+
+        // TunnelStatus sanitizes interface names and encodes truthful health fields.
+        let healthy = TunnelStatus("connected", status: "connected", networkPaused: false, devicePaused: false, defaultInterface: "pdp_ip0")
+        let encoded = try JSONEncoder().encode(healthy)
+        let decoded = try JSONDecoder().decode(TunnelStatus.self, from: encoded)
+        precondition(decoded.state == "connected" && decoded.status == "connected" && decoded.networkPaused == false && decoded.defaultInterface == "pdp_ip0")
+        precondition(healthy.event["defaultInterface"] as? String == "pdp_ip0" && healthy.event["networkPaused"] as? Bool == false)
+        let tainted = TunnelStatus("connected", defaultInterface: "en0 secret=1")
+        precondition(tainted.defaultInterface == "" && tainted.event["defaultInterface"] == nil)
+
+        // Lifecycle whitelist rejects arbitrary text.
+        precondition(TunnelLifecycleEvent.allowedEvents == ["default_interface_changed", "sleep", "wake", "network_reset", "network_paused"])
+        let logEvent = TunnelLifecycleEvent(seq: 1, event: "network_reset").logEvent
+        precondition(logEvent["type"] as? String == "log" && logEvent["level"] as? String == "info" && logEvent["message"] as? String == "network_reset")
     }
 
     private static func scopedPrimitiveChecks(_ full: CoreCapabilities) throws {

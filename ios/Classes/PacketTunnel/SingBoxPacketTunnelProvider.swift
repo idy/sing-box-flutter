@@ -39,10 +39,15 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
                     throw TunnelFailure(code: "stale_configuration", message: "The requested VPN configuration was replaced before startup.")
                 }
                 self.setStatus("connecting")
+                try? storage.resetLifecycleJournal(sessionID: saved.sessionID)
                 try ConfigPreflight.check(saved.config, capabilities: capabilities, requireTUN: true)
                 try NativeCore.setup(storage: storage)
                 try NativeCore.check(saved.config)
-                let platform = ApplePlatformInterface(provider: self)
+                let platform = ApplePlatformInterface(provider: self) { [weak provider = self] event in
+                    provider?.coreQueue.async {
+                        provider?.recordLifecycleEvent(event)
+                    }
+                }
                 self.platform = platform
                 var error: NSError?
                 guard let server = LibboxNewCommandServer(platform, platform, &error), error == nil else {
@@ -104,11 +109,21 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
                 return
             }
             switch command {
-            case "getStatus": completionHandler?(try? JSONEncoder().encode(self.status))
+            case "getStatus", "getHealth":
+                completionHandler?(try? JSONEncoder().encode(self.currentTruthfulStatus()))
             case "getVersion":
                 completionHandler?(try? JSONSerialization.data(withJSONObject: ["version": LibboxVersion()]))
             case "getTraffic":
                 completionHandler?(try? JSONEncoder().encode(self.currentTraffic()))
+            case "resetNetwork":
+                guard self.status.state == "connected", let commandServer = self.commandServer else {
+                    completionHandler?(try? JSONSerialization.data(withJSONObject: ["ok": true, "reset": false]))
+                    return
+                }
+                let ok = self.resetNativeNetwork(commandServer)
+                self.platform?.clearDNSCacheDebounced()
+                self.recordLifecycleEvent("network_reset")
+                completionHandler?(try? JSONSerialization.data(withJSONObject: ["ok": ok, "reset": ok]))
             default: completionHandler?(self.messageError("unsupported"))
             }
         }
@@ -117,12 +132,20 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
     override open func sleep(completionHandler: @escaping () -> Void) {
         coreQueue.async {
             self.commandServer?.pause()
+            self.recordLifecycleEvent("sleep")
             completionHandler()
         }
     }
 
     override open func wake() {
-        coreQueue.async { self.commandServer?.wake() }
+        coreQueue.async {
+            guard let commandServer = self.commandServer else { return }
+            commandServer.wake()
+            self.resetNativeNetwork(commandServer)
+            self.platform?.renotifyCurrentPath()
+            self.recordLifecycleEvent("wake")
+            self.recordLifecycleEvent("network_reset")
+        }
     }
 
     func stopFromCore() {
@@ -167,6 +190,79 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
         #else
         return .zero
         #endif
+    }
+
+    @discardableResult
+    private func resetNativeNetwork(_ commandServer: LibboxCommandServer) -> Bool {
+        #if SINGBOX_SELECTABLE_CORE
+        do {
+            try commandServer.resetNetwork()
+            return true
+        } catch {
+            return false
+        }
+        #else
+        commandServer.resetNetwork()
+        return true
+        #endif
+    }
+
+    private func currentTruthfulStatus() -> TunnelStatus {
+        guard status.state == "connected" else {
+            return TunnelStatus(
+                status.state,
+                message: status.message,
+                sessionID: sessionID,
+                status: status.state,
+                networkPaused: false,
+                devicePaused: false,
+                defaultInterface: platform?.defaultInterfaceName ?? ""
+            )
+        }
+        guard let commandServer else {
+            return TunnelStatus(
+                "disconnected",
+                message: "The tunnel engine is no longer running.",
+                sessionID: sessionID,
+                status: "disconnected",
+                networkPaused: false,
+                devicePaused: false,
+                defaultInterface: ""
+            )
+        }
+        #if SINGBOX_SELECTABLE_CORE
+        let networkPaused = commandServer.isNetworkPaused() || (platform?.isNetworkPaused ?? false)
+        let devicePaused = commandServer.isDevicePaused()
+        let coreInterface = commandServer.defaultInterfaceName()
+        let defaultInterface = coreInterface.isEmpty ? (platform?.defaultInterfaceName ?? "") : coreInterface
+        #else
+        let networkPaused = platform?.isNetworkPaused ?? false
+        let devicePaused = false
+        let defaultInterface = platform?.defaultInterfaceName ?? ""
+        #endif
+        let engineStatus: String
+        if networkPaused {
+            engineStatus = "network_paused"
+        } else if devicePaused {
+            engineStatus = "paused"
+        } else {
+            engineStatus = "connected"
+        }
+        return TunnelStatus(
+            "connected",
+            message: status.message,
+            sessionID: sessionID,
+            status: engineStatus,
+            networkPaused: networkPaused,
+            devicePaused: devicePaused,
+            defaultInterface: defaultInterface
+        )
+    }
+
+    private func recordLifecycleEvent(_ event: String) {
+        guard TunnelLifecycleEvent.allowedEvents.contains(event), let storage else { return }
+        try? storage.appendLifecycleEvent(event, sessionID: sessionID)
+        DarwinLifecycleNotifier.post(name: storage.lifecycleNotificationName)
     }
 
     private func setStatus(_ state: String, message: String? = nil) {

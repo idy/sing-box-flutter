@@ -24,8 +24,15 @@ internal object NativeRuntime {
     }
     val main = Handler(Looper.getMainLooper())
     private val lock = Any()
-    private val listeners = mutableSetOf<(Map<String, String>) -> Unit>()
-    private var status = statusEvent("disconnected")
+    private val listeners = mutableSetOf<(Map<String, Any>) -> Unit>()
+    private var status: Map<String, Any> = statusEvent("disconnected")
+    private val allowedLifecycleLogs = setOf(
+        "default_interface_changed",
+        "sleep",
+        "wake",
+        "network_reset",
+        "network_paused",
+    )
     private var pendingStart: StartRequest? = null
     private var generation = 0L
     @Volatile var initialized = false
@@ -147,7 +154,21 @@ internal object NativeRuntime {
         }
     }
 
-    fun snapshot(): Map<String, String> = synchronized(lock) { status.toMap() }
+    /** Called only on worker. Completes as a no-op when disconnected. */
+    fun resetNetwork() {
+        service?.resetNetworkOnWorker()
+    }
+
+    fun snapshot(): Map<String, Any> {
+        val base = synchronized(lock) { status.toMutableMap() }
+        if (base["state"] == "connected") {
+            service?.networkHealth()?.let { (paused, iface) ->
+                base["networkPaused"] = paused
+                if (iface.isNotEmpty()) base["defaultInterface"] = iface
+            }
+        }
+        return base
+    }
 
     fun traffic(): Map<String, Long> = service?.getTraffic() ?: SingBoxVpnService.ZERO_TRAFFIC
 
@@ -157,18 +178,29 @@ internal object NativeRuntime {
         listeners.toList().forEach { listener -> main.post { listener(event) } }
     }
 
-    fun subscribe(listener: (Map<String, String>) -> Unit) = synchronized(lock) {
+    fun publishLog(level: String, message: String) {
+        if (message !in allowedLifecycleLogs) return
+        val event: Map<String, Any> = mapOf(
+            "type" to "log",
+            "level" to level,
+            "message" to message,
+        )
+        val targets = synchronized(lock) { listeners.toList() }
+        targets.forEach { listener -> main.post { listener(event) } }
+    }
+
+    fun subscribe(listener: (Map<String, Any>) -> Unit) = synchronized(lock) {
         listeners.add(listener)
         val current = status.toMap()
         main.post { listener(current) }
     }
 
-    fun unsubscribe(listener: (Map<String, String>) -> Unit) = synchronized(lock) {
+    fun unsubscribe(listener: (Map<String, Any>) -> Unit) = synchronized(lock) {
         listeners.remove(listener)
         Unit
     }
 
-    private fun statusEvent(state: String, message: String? = null): Map<String, String> =
+    private fun statusEvent(state: String, message: String? = null): Map<String, Any> =
         buildMap {
             put("type", "status")
             put("state", state)

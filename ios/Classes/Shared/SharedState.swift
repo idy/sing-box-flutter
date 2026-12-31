@@ -7,6 +7,11 @@ final class TunnelStorage {
     let root: URL
     private var configurationURL: URL { root.appendingPathComponent("configuration.json") }
     private var statusURL: URL { root.appendingPathComponent("status.json") }
+    private var lifecycleURL: URL { root.appendingPathComponent("lifecycle.json") }
+
+    var lifecycleNotificationName: String {
+        DarwinLifecycleNotifier.notificationName(forAppGroup: appGroup)
+    }
 
     init(appGroup: String, containerURL: (String) -> URL? = {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
@@ -67,6 +72,37 @@ final class TunnelStorage {
               let value = try? JSONDecoder().decode(TunnelStatus.self, from: data),
               ["disconnected", "connecting", "connected", "disconnecting", "error"].contains(value.state) else { return nil }
         return value
+    }
+
+    func resetLifecycleJournal(sessionID: String?) throws {
+        try write(TunnelLifecycleJournal(sessionID: sessionID, lastSeq: 0, events: []), to: lifecycleURL)
+    }
+
+    func appendLifecycleEvent(_ event: String, sessionID: String?) throws {
+        guard TunnelLifecycleEvent.allowedEvents.contains(event) else { return }
+        let existing = readLifecycleJournal()
+        let baseSeq: Int64
+        var events: [TunnelLifecycleEvent]
+        if let existing, existing.sessionID == sessionID {
+            baseSeq = existing.lastSeq
+            events = existing.events
+        } else {
+            baseSeq = 0
+            events = []
+        }
+        let nextSeq = baseSeq + 1
+        events.append(TunnelLifecycleEvent(seq: nextSeq, event: event))
+        if events.count > TunnelLifecycleJournal.maxEntries {
+            events.removeFirst(events.count - TunnelLifecycleJournal.maxEntries)
+        }
+        try write(TunnelLifecycleJournal(sessionID: sessionID, lastSeq: nextSeq, events: events), to: lifecycleURL)
+    }
+
+    func readLifecycleJournal() -> TunnelLifecycleJournal? {
+        guard let data = try? Data(contentsOf: lifecycleURL),
+              let value = try? JSONDecoder().decode(TunnelLifecycleJournal.self, from: data) else { return nil }
+        let filtered = value.events.filter { TunnelLifecycleEvent.allowedEvents.contains($0.event) }
+        return TunnelLifecycleJournal(sessionID: value.sessionID, lastSeq: value.lastSeq, events: filtered)
     }
 
     private func createDirectory(_ url: URL) throws {

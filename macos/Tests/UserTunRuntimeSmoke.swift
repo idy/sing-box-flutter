@@ -46,6 +46,7 @@ enum UserTunRuntimeSmoke {
         private let lock = NSLock()
         private var closed = false
         private var closes = 0
+        private var resets = 0
         private var dnsFailure: (() -> Void)?
         var currentTraffic = TunnelTraffic.zero
 
@@ -60,6 +61,7 @@ enum UserTunRuntimeSmoke {
             self.closeFails = closeFails
         }
         var closeCount: Int { lock.lock(); defer { lock.unlock() }; return closes }
+        var resetCount: Int { lock.lock(); defer { lock.unlock() }; return resets }
         func prepare(_ config: String) throws -> UserTunDNSPlan {
             prepareEntered.signal()
             if blockPrepare { userTunRequire(prepareGate.wait(timeout: .now() + 5) == .success) }
@@ -85,6 +87,7 @@ enum UserTunRuntimeSmoke {
             if closeFails { throw NSError(domain: "private-close-config-credential", code: 1) }
         }
         func traffic() -> TunnelTraffic { lock.lock(); defer { lock.unlock() }; return closed ? .zero : currentTraffic }
+        func resetNetwork() throws { lock.lock(); defer { lock.unlock() }; if !closed { resets += 1 } }
         func failDNS() { lock.lock(); let callback = dnsFailure; lock.unlock(); callback?() }
     }
 
@@ -175,10 +178,12 @@ enum UserTunRuntimeSmoke {
         replacement.currentTraffic = TunnelTraffic(uploadBytes: 4096, downloadBytes: 8192, connectedAt: 1_700_000_000_000)
         let connectedTraffic = await call(staleRuntime, "getTraffic") as? [String: Any]
         userTunRequire(connectedTraffic?["uploadBytes"] as? Int64 == 4096 && connectedTraffic?["downloadBytes"] as? Int64 == 8192 && connectedTraffic?["connectedAt"] as? Int64 == 1_700_000_000_000)
+        userTunRequire(await call(staleRuntime, "resetNetwork") == nil && replacement.resetCount == 1)
         replacement.failDNS()
         userTunRequire(await eventually { staleStatuses.states.last == "error" && replacement.closeCount == 1 })
         let stoppedTraffic = await call(staleRuntime, "getTraffic") as? [String: Any]
         userTunRequire(stoppedTraffic?["uploadBytes"] as? Int64 == 0 && stoppedTraffic?["downloadBytes"] as? Int64 == 0 && stoppedTraffic?["connectedAt"] as? Int64 == 0)
+        userTunRequire(await call(staleRuntime, "resetNetwork") == nil && replacement.resetCount == 1)
         userTunRequire(replacement.closeCount == 1)
         _ = await call(staleRuntime, "stop")
 

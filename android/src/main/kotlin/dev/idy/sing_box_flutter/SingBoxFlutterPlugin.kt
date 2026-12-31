@@ -21,7 +21,7 @@ class SingBoxFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
     private lateinit var events: EventChannel
     private var activityBinding: ActivityPluginBinding? = null
     private var permissionResult: MethodChannel.Result? = null
-    private var statusListener: ((Map<String, String>) -> Unit)? = null
+    private var statusListener: ((Map<String, Any>) -> Unit)? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
@@ -44,6 +44,7 @@ class SingBoxFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
             "stop" -> "Could not stop the native VPN."
             "getStatus" -> "Could not read native status."
             "getTraffic" -> "Could not read native traffic statistics."
+            "resetNetwork" -> "Could not reset the native VPN network."
             else -> {
                 result.notImplemented()
                 return
@@ -72,6 +73,10 @@ class SingBoxFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
                     }
                     "getStatus" -> NativeRuntime.snapshot()
                     "getTraffic" -> NativeRuntime.traffic()
+                    "resetNetwork" -> {
+                        NativeRuntime.resetNetwork()
+                        null
+                    }
                     else -> null
                 }
                 NativeRuntime.main.post { result.success(value) }
@@ -126,11 +131,11 @@ class SingBoxFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
 
     override fun onListen(arguments: Any?, sink: EventChannel.EventSink) {
         onCancel(null)
-        val listener: (Map<String, String>) -> Unit = { event ->
+        val listener: (Map<String, Any>) -> Unit = { event ->
             if (statusListener != null) sink.success(event)
         }
         // The identity check prevents delivery of already queued events to an old subscription.
-        lateinit var guarded: (Map<String, String>) -> Unit
+        lateinit var guarded: (Map<String, Any>) -> Unit
         guarded = { event -> if (statusListener === guarded) listener(event) }
         statusListener = guarded
         NativeRuntime.subscribe(guarded)

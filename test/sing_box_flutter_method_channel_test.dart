@@ -78,4 +78,18 @@ void main() {
       )),
     );
   });
+
+  test('resetNetwork invokes method channel and propagates native errors',
+      () async {
+    await platform.resetNetwork();
+    failure = PlatformException(code: 'reset_network_failed');
+    await expectLater(
+      platform.resetNetwork(),
+      throwsA(isA<PlatformException>().having(
+        (error) => error.code,
+        'code',
+        'reset_network_failed',
+      )),
+    );
+  });
 }

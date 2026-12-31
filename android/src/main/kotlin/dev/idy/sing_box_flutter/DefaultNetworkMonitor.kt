@@ -24,19 +24,29 @@ internal class DefaultNetworkMonitor(private val service: SingBoxVpnService) {
     val connectivity: ConnectivityManager = service.getSystemService(ConnectivityManager::class.java)
     @Volatile var currentNetwork: Network? = null
         private set
+    @Volatile var currentInterfaceName: String = ""
+        private set
+    @Volatile var isNetworkPaused: Boolean = false
+        private set
     @Volatile private var listener: InterfaceUpdateListener? = null
     @Volatile private var running = false
     private var callbackThread: HandlerThread? = null
     private var handler: Handler? = null
+    // Accessed on callbackThread (inside dispatch) and start()/close().
+    private val availableNetworks = LinkedHashSet<Network>()
     // The listener seed (on libbox's start thread) and connectivity callbacks (on
     // callbackThread) both publish. Each reads currentNetwork inside this lock and
     // delivers before releasing it, so a seed read before a newer network can never
     // be delivered after it: whichever publication runs last reads the newest path.
     // Delivery calls into libbox, which may call getInterfaces but never this lock.
     private val publication = Any()
+    private var lastPublishedInterfaceName: String? = null
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = dispatch { select(network) }
+        override fun onAvailable(network: Network) = dispatch {
+            availableNetworks.add(network)
+            select(network)
+        }
         override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = dispatch {
             if (network == currentNetwork) publish()
         }
@@ -44,7 +54,10 @@ internal class DefaultNetworkMonitor(private val service: SingBoxVpnService) {
             if (network == currentNetwork) publish()
         }
         override fun onLost(network: Network) = dispatch {
-            if (network == currentNetwork) select(null)
+            availableNetworks.remove(network)
+            if (network == currentNetwork) {
+                select(findFallbackNetwork(network))
+            }
         }
     }
 
@@ -78,8 +91,9 @@ internal class DefaultNetworkMonitor(private val service: SingBoxVpnService) {
         }
         // Seed the initial path without ever choosing another VPN as the underlying network.
         connectivity.activeNetwork?.let { network ->
-            if (connectivity.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true) {
+            if (isUsablePhysicalNetwork(connectivity.getNetworkCapabilities(network))) {
                 currentNetwork = network
+                availableNetworks.add(network)
             }
         }
     }
@@ -95,12 +109,43 @@ internal class DefaultNetworkMonitor(private val service: SingBoxVpnService) {
             running = false
             try { connectivity.unregisterNetworkCallback(callback) } finally {
                 currentNetwork = null
+                currentInterfaceName = ""
+                isNetworkPaused = false
+                availableNetworks.clear()
+                synchronized(publication) { lastPublishedInterfaceName = null }
                 handler?.removeCallbacksAndMessages(null)
                 callbackThread?.quitSafely()
                 callbackThread = null
                 handler = null
             }
         }
+    }
+
+    internal fun findFallbackNetwork(lostNetwork: Network): Network? {
+        val candidates = LinkedHashSet<Network>()
+        availableNetworks.toList().asReversed().forEach { if (it != lostNetwork) candidates.add(it) }
+        connectivity.activeNetwork?.takeIf { it != lostNetwork }?.let { candidates.add(it) }
+        @Suppress("DEPRECATION")
+        runCatching { connectivity.allNetworks }.getOrNull()?.forEach {
+            if (it != lostNetwork) candidates.add(it)
+        }
+        val usable = candidates.mapNotNull { candidate ->
+            val capabilities = connectivity.getNetworkCapabilities(candidate)
+            if (isUsablePhysicalNetwork(capabilities)) candidate to capabilities!! else null
+        }
+        return usable.firstOrNull { (_, caps) ->
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        }?.first
+            ?: usable.firstOrNull { (_, caps) ->
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            }?.first
+            ?: usable.firstOrNull { (_, caps) ->
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+            }?.first
+            ?: usable.firstOrNull()?.first
     }
 
     private fun dispatch(block: () -> Unit) {
@@ -130,28 +175,63 @@ internal class DefaultNetworkMonitor(private val service: SingBoxVpnService) {
 
     /** Publishes the current path; see [publication] for the ordering guarantee. */
     private fun publish(attempt: Int = 0) {
+        var lifecycleEvent: String? = null
         synchronized(publication) {
             val target = listener ?: return
             if (!running) return
             val network = currentNetwork
             if (network == null) {
+                val shouldEmitPaused = lastPublishedInterfaceName != ""
+                currentInterfaceName = ""
+                isNetworkPaused = true
+                lastPublishedInterfaceName = ""
                 target.updateDefaultInterface("", -1, false, false)
-                return
+                if (shouldEmitPaused) lifecycleEvent = "network_paused"
+            } else {
+                val properties = connectivity.getLinkProperties(network)
+                val capabilities = connectivity.getNetworkCapabilities(network)
+                val name = properties?.interfaceName
+                val index = name?.let { runCatching { NetworkInterface.getByName(it)?.index }.getOrNull() }
+                if (index == null || index <= 0 || capabilities == null) {
+                    // LinkProperties may arrive after onAvailable; retry off the lifecycle and UI threads.
+                    if (attempt < 10) {
+                        handler?.postDelayed({
+                            if (running && currentNetwork == network) publish(attempt + 1)
+                        }, 100)
+                        return
+                    }
+                    val shouldEmitPaused = lastPublishedInterfaceName != ""
+                    currentInterfaceName = ""
+                    isNetworkPaused = true
+                    lastPublishedInterfaceName = ""
+                    target.updateDefaultInterface("", -1, false, false)
+                    if (shouldEmitPaused) lifecycleEvent = "network_paused"
+                } else {
+                    val previous = lastPublishedInterfaceName
+                    currentInterfaceName = name
+                    isNetworkPaused = false
+                    lastPublishedInterfaceName = name
+                    target.updateDefaultInterface(
+                        name,
+                        index,
+                        !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+                        false,
+                    )
+                    if (previous != null && previous != name) {
+                        lifecycleEvent = "default_interface_changed"
+                    }
+                }
             }
-            val properties = connectivity.getLinkProperties(network)
-            val capabilities = connectivity.getNetworkCapabilities(network)
-            val name = properties?.interfaceName
-            val index = name?.let { runCatching { NetworkInterface.getByName(it)?.index }.getOrNull() }
-            if (index == null || index <= 0 || capabilities == null) {
-                // LinkProperties may arrive after onAvailable; retry off the lifecycle and UI threads.
-                if (attempt < 10) handler?.postDelayed({
-                    if (running && currentNetwork == network) publish(attempt + 1)
-                }, 100)
-                else target.updateDefaultInterface("", -1, false, false)
-                return
-            }
-            target.updateDefaultInterface(name, index,
-                !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED), false)
+        }
+        lifecycleEvent?.let { NativeRuntime.publishLog("info", it) }
+    }
+
+    companion object {
+        internal fun isUsablePhysicalNetwork(capabilities: NetworkCapabilities?): Boolean {
+            if (capabilities == null) return false
+            return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
         }
     }
 }

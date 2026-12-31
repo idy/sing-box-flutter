@@ -41,13 +41,23 @@ sealed class SingBoxEvent {
 /// A connection status reported by the native VPN service.
 final class VpnStatus extends SingBoxEvent {
   /// Creates an immutable status value.
-  const VpnStatus({required this.state, this.message});
+  const VpnStatus({
+    required this.state,
+    this.message,
+    this.networkPaused = false,
+    this.defaultInterface,
+  });
 
   /// Decodes a native status response.
   factory VpnStatus.fromMap(Map<Object?, Object?> value) {
     final name = value['state'];
     final message = value['message'];
-    if (name is! String || (message != null && message is! String)) {
+    final networkPaused = value['networkPaused'];
+    final defaultInterface = value['defaultInterface'];
+    if (name is! String ||
+        (message != null && message is! String) ||
+        (networkPaused != null && networkPaused is! bool) ||
+        (defaultInterface != null && defaultInterface is! String)) {
       throw const FormatException('Malformed native VPN status.');
     }
     final states =
@@ -55,7 +65,13 @@ final class VpnStatus extends SingBoxEvent {
     if (states.isEmpty) {
       throw const FormatException('Unknown native VPN state.');
     }
-    return VpnStatus(state: states.single, message: message as String?);
+    final iface = defaultInterface as String?;
+    return VpnStatus(
+      state: states.single,
+      message: message as String?,
+      networkPaused: (networkPaused as bool?) ?? false,
+      defaultInterface: (iface != null && iface.isNotEmpty) ? iface : null,
+    );
   }
 
   /// The current native connection state.
@@ -63,6 +79,12 @@ final class VpnStatus extends SingBoxEvent {
 
   /// A diagnostic message, if provided by the native service.
   final String? message;
+
+  /// Whether the native core is paused waiting for a physical network interface.
+  final bool networkPaused;
+
+  /// The active physical default interface name, when reported by the backend.
+  final String? defaultInterface;
 
   /// Whether the native core and tunnel are connected.
   bool get isConnected => state == VpnConnectionState.connected;

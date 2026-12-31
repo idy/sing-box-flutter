@@ -3,6 +3,7 @@ package libbox
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -220,6 +221,123 @@ func TestMobileWakeEndsDevicePauseOnEveryPlatform(t *testing.T) {
 	}
 	if strings.Count(string(content), " awake\n") != 2 {
 		t.Fatal("wake did not record its lifecycle event")
+	}
+	if strings.Count(string(content), " network_reset\n") != 2 {
+		t.Fatal("wake did not record its network_reset lifecycle event")
+	}
+}
+
+type lifecycleTestPlatform struct {
+	monitorTestPlatform
+	listener InterfaceUpdateListener
+}
+
+func (p *lifecycleTestPlatform) StartDefaultInterfaceMonitor(listener InterfaceUpdateListener) error {
+	p.listener = listener
+	return nil
+}
+
+func (*lifecycleTestPlatform) ReadWIFIState() *WIFIState { return nil }
+
+func TestBoxEngineResetNetworkAndPauseState(t *testing.T) {
+	dir := t.TempDir()
+	ctx := cacheTestContext(dir)
+	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(`{"log":{"output":"mobile.log"},"dns":{"servers":[{"type":"udp","tag":"test-dns","server":"127.0.0.1","server_port":9}],"final":"test-dns"},"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sysIfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hostIfaces []*NetworkInterface
+	for _, sys := range sysIfaces {
+		if sys.Flags&net.FlagUp == 0 || sys.Index <= 0 {
+			continue
+		}
+		hostIfaces = append(hostIfaces, &NetworkInterface{
+			Index: int32(sys.Index),
+			Name:  sys.Name,
+			MTU:   int32(sys.MTU),
+			Flags: unix.IFF_UP,
+		})
+	}
+	if len(hostIfaces) == 0 {
+		t.Fatal("test host has no UP network interfaces")
+	}
+	platform := &lifecycleTestPlatform{
+		monitorTestPlatform: monitorTestPlatform{interfaces: hostIfaces},
+	}
+	mobile, err := newBoxEngine(ctx, platform, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := mobile.(*boxEngine)
+	t.Cleanup(func() { _ = engine.Close() })
+
+	// ResetNetwork before Start must be a safe no-op (never dereference uninitialized router).
+	if err := engine.ResetNetwork(); err != nil {
+		t.Fatalf("unstarted ResetNetwork returned error: %v", err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatalf("boxEngine.Start failed: %v", err)
+	}
+	if platform.listener == nil {
+		t.Fatal("Start did not register an interface update listener")
+	}
+	// Starting with no default interface triggers NetworkPause inside sing-box.
+	if !engine.IsNetworkPaused() || engine.DefaultInterfaceName() != "" {
+		t.Fatalf("expected network paused without interface, got paused=%v iface=%q", engine.IsNetworkPaused(), engine.DefaultInterfaceName())
+	}
+
+	// Publishing a real host interface clears NetworkPause and updates DefaultInterfaceName.
+	first := hostIfaces[0]
+	platform.listener.UpdateDefaultInterface(first.Name, first.Index, false, false)
+	if engine.IsNetworkPaused() || engine.DefaultInterfaceName() != first.Name {
+		t.Fatalf("expected %q active, got paused=%v iface=%q", first.Name, engine.IsNetworkPaused(), engine.DefaultInterfaceName())
+	}
+
+	if len(hostIfaces) > 1 {
+		second := hostIfaces[1]
+		platform.listener.UpdateDefaultInterface(second.Name, second.Index, true, false)
+		if engine.IsNetworkPaused() || engine.DefaultInterfaceName() != second.Name {
+			t.Fatalf("expected %q active, got paused=%v iface=%q", second.Name, engine.IsNetworkPaused(), engine.DefaultInterfaceName())
+		}
+	}
+
+	// Losing all interfaces pauses the network again.
+	platform.listener.UpdateDefaultInterface("", -1, false, false)
+	if !engine.IsNetworkPaused() || engine.DefaultInterfaceName() != "" {
+		t.Fatalf("expected network paused after loss, got paused=%v iface=%q", engine.IsNetworkPaused(), engine.DefaultInterfaceName())
+	}
+
+	// Device Pause / Wake / ResetNetwork lifecycle.
+	engine.Pause()
+	if !engine.IsDevicePaused() {
+		t.Fatal("Pause did not mark device paused")
+	}
+	engine.Wake()
+	if engine.IsDevicePaused() {
+		t.Fatal("Wake left device paused")
+	}
+	if err := engine.ResetNetwork(); err != nil {
+		t.Fatalf("started ResetNetwork returned error: %v", err)
+	}
+	if err := engine.Close(); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(filepath.Join(dir, "mobile.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(content)
+	for _, want := range []string{" started\n", " paused\n", " network_paused\n", " network_awake\n", " network_reset\n", " awake\n", " stopped\n"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("mobile.log missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Count(text, " network_reset\n") != 3 {
+		t.Fatalf("expected 3 network_reset events (pre-start + Wake + ResetNetwork), got:\n%s", text)
 	}
 }
 

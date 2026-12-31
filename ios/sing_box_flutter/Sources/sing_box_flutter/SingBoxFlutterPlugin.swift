@@ -20,6 +20,9 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
     private var notificationTitle = "sing-box"
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
+    private var lifecycleObserver: DarwinLifecycleObserver?
+    private var lastLifecycleSessionID: String?
+    private var lastLifecycleSeq: Int64 = 0
     private var eventSink: FlutterEventSink?
     private var startRequested = false
     private var stopRequested = false
@@ -40,6 +43,7 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
 
     deinit {
         if let statusObserver { NotificationCenter.default.removeObserver(statusObserver) }
+        lifecycleObserver?.invalidate()
     }
 
     public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
@@ -84,7 +88,7 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
             initialize(arguments, result: result)
             return
         }
-        guard ["checkConfig", "requestPermission", "start", "stop", "getStatus", "getTraffic"].contains(call.method) else {
+        guard ["checkConfig", "requestPermission", "start", "stop", "getStatus", "getTraffic", "resetNetwork"].contains(call.method) else {
             finish(result, FlutterMethodNotImplemented)
             return
         }
@@ -125,6 +129,8 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
                         catch { self.fail(result, .storage); return }
                         do {
                             self.startRequested = true
+                            self.lastLifecycleSessionID = configuration.sessionID
+                            self.lastLifecycleSeq = 0
                             try session.startVPNTunnel(options: ["sessionID": configuration.sessionID as NSString])
                             self.emit(TunnelStatus("connecting"))
                             self.finish(result)
@@ -160,6 +166,8 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
         case "getTraffic":
             refreshStatus()
             queryProviderTraffic(result: result)
+        case "resetNetwork":
+            resetProviderNetwork(result: result)
         default:
             finish(result, FlutterMethodNotImplemented)
         }
@@ -196,6 +204,7 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
                                 self.storage = newStorage
                                 self.providerBundleIdentifier = bundle
                                 self.notificationTitle = title
+                                self.attachLifecycleObserver(for: newStorage)
                                 self.setManager(self.findManager(managers, bundle: bundle, appGroup: group))
                                 self.refreshStatus()
                                 self.finish(result)
@@ -319,26 +328,100 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
         guard !stopRequested, let manager, [.connected, .reasserting].contains(manager.connection.status),
               let session = manager.connection as? NETunnelProviderSession,
               let request = try? JSONSerialization.data(withJSONObject: ["version": 1, "command": "getStatus"]) else {
+            drainLifecycleEvents()
             finish(result, status.event)
             return
         }
         var completed = false
-        let complete: (Data?) -> Void = { data in
+        let complete: (Data?, Bool) -> Void = { data, failed in
             guard !completed else { return }
             completed = true
             // Do not let a delayed provider reply override a more recent OS disconnect.
             self.refreshStatus()
-            if manager.connection.status == .connected,
-               let data, let reply = try? JSONDecoder().decode(TunnelStatus.self, from: data),
-               ["connected", "error"].contains(reply.state) {
-                self.emit(TunnelStatus(reply.state, message: reply.message))
+            let reply = data.flatMap { try? JSONDecoder().decode(TunnelStatus.self, from: $0) }
+            if let resolved = ApplePathPolicy.resolveProviderStatus(
+                osIsConnected: manager.connection.status == .connected,
+                stopRequested: self.stopRequested,
+                reply: reply,
+                failed: failed
+            ) {
+                self.emit(resolved)
             }
+            self.drainLifecycleEvents()
             self.finish(result, self.status.event)
         }
         do {
-            try session.sendProviderMessage(request) { data in DispatchQueue.main.async { complete(data) } }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { complete(nil) }
-        } catch { complete(nil) }
+            try session.sendProviderMessage(request) { data in
+                DispatchQueue.main.async { complete(data, data == nil) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { complete(nil, true) }
+        } catch {
+            complete(nil, true)
+        }
+    }
+
+    private func resetProviderNetwork(result: @escaping FlutterResult) {
+        guard !stopRequested, let manager, [.connected, .reasserting].contains(manager.connection.status),
+              let session = manager.connection as? NETunnelProviderSession,
+              let request = try? JSONSerialization.data(withJSONObject: ["version": 1, "command": "resetNetwork"]) else {
+            finish(result)
+            return
+        }
+        var completed = false
+        let complete: (Data?, Bool) -> Void = { data, failed in
+            guard !completed else { return }
+            completed = true
+            if failed {
+                self.refreshStatus()
+                if !self.stopRequested, manager.connection.status == .connected {
+                    self.fail(result, TunnelFailure(code: "reset_network_failed", message: "The VPN extension did not respond to the network reset request."))
+                    return
+                }
+            } else if let data,
+                      let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let errorCode = reply["error"] as? String {
+                self.fail(result, TunnelFailure(code: errorCode, message: "The VPN extension could not reset the network."))
+                return
+            }
+            self.drainLifecycleEvents()
+            self.finish(result)
+        }
+        do {
+            try session.sendProviderMessage(request) { data in
+                DispatchQueue.main.async { complete(data, data == nil) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { complete(nil, true) }
+        } catch {
+            complete(nil, true)
+        }
+    }
+
+    private func attachLifecycleObserver(for storage: TunnelStorage) {
+        lifecycleObserver?.invalidate()
+        if let journal = storage.readLifecycleJournal() {
+            lastLifecycleSessionID = journal.sessionID
+            lastLifecycleSeq = journal.lastSeq
+        } else {
+            lastLifecycleSessionID = storage.currentSessionID()
+            lastLifecycleSeq = 0
+        }
+        lifecycleObserver = DarwinLifecycleObserver(name: storage.lifecycleNotificationName) { [weak self] in
+            DispatchQueue.main.async {
+                self?.drainLifecycleEvents()
+            }
+        }
+    }
+
+    private func drainLifecycleEvents() {
+        guard let storage, let eventSink, let journal = storage.readLifecycleJournal() else { return }
+        if journal.sessionID != lastLifecycleSessionID {
+            lastLifecycleSessionID = journal.sessionID
+            lastLifecycleSeq = 0
+        }
+        for entry in journal.events where entry.seq > lastLifecycleSeq {
+            lastLifecycleSeq = entry.seq
+            eventSink(entry.logEvent)
+        }
     }
 
     private func queryProviderTraffic(result: @escaping FlutterResult) {
@@ -373,6 +456,7 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
     public func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
         eventSink = events
         refreshStatus()
+        drainLifecycleEvents()
         return nil
     }
 

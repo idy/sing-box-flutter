@@ -11,13 +11,17 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.IpPrefix
 import android.net.InetAddresses
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import io.nekohasekai.libbox.CommandServer
 import io.nekohasekai.libbox.CommandServerHandler
 import io.nekohasekai.libbox.Libbox
@@ -35,12 +39,49 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
     private var tunnel: ParcelFileDescriptor? = null
     private val destroyed = AtomicBoolean(false)
     private val revoked = AtomicBoolean(false)
+    private val idleReceiverRegistered = AtomicBoolean(false)
     private var sessionName = "sing-box"
+
+    // Test-only seams for Robolectric lifecycle verification without loading JNI.
+    internal var pauseOverride: (() -> Unit)? = null
+    internal var wakeOverride: (() -> Unit)? = null
+    internal var resetNetworkOverride: (() -> Unit)? = null
+
+    private val idleReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) return
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+            val powerManager = getSystemService(PowerManager::class.java) ?: return
+            handleDeviceIdleModeChanged(powerManager.isDeviceIdleMode)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         NativeRuntime.service = this
         platform = AndroidPlatform(this)
+        registerIdleReceiver()
+    }
+
+    private fun registerIdleReceiver() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        if (!idleReceiverRegistered.compareAndSet(false, true)) return
+        val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(idleReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(idleReceiver, filter)
+            }
+        } catch (_: Exception) {
+            idleReceiverRegistered.set(false)
+        }
+    }
+
+    private fun unregisterIdleReceiver() {
+        if (!idleReceiverRegistered.compareAndSet(true, false)) return
+        runCatching { unregisterReceiver(idleReceiver) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -100,6 +141,59 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
         }
     }
 
+    internal fun handleDeviceIdleModeChanged(idle: Boolean) {
+        NativeRuntime.worker.execute {
+            if (destroyed.get() || revoked.get()) return@execute
+            if (idle) {
+                val override = pauseOverride
+                if (override != null) {
+                    override()
+                } else {
+                    val server = commandServer ?: return@execute
+                    runCatching { server.pause() }
+                }
+                NativeRuntime.publishLog("info", "sleep")
+            } else {
+                val wakeHook = wakeOverride
+                val resetHook = resetNetworkOverride
+                if (wakeHook != null || resetHook != null) {
+                    wakeHook?.invoke()
+                    resetHook?.invoke()
+                } else {
+                    val server = commandServer ?: return@execute
+                    runCatching { server.wake() }
+                    runCatching { server.resetNetwork() }
+                }
+                NativeRuntime.publishLog("info", "wake")
+                NativeRuntime.publishLog("info", "network_reset")
+            }
+        }
+    }
+
+    internal fun resetNetworkOnWorker() {
+        if (destroyed.get() || revoked.get()) return
+        val override = resetNetworkOverride
+        if (override != null) {
+            override()
+            NativeRuntime.publishLog("info", "network_reset")
+            return
+        }
+        val server = commandServer ?: return
+        server.resetNetwork()
+        NativeRuntime.publishLog("info", "network_reset")
+    }
+
+    internal fun networkHealth(): Pair<Boolean, String>? {
+        val server = commandServer ?: return null
+        if (destroyed.get() || revoked.get()) return null
+        val monitor = platform.networkMonitor
+        val corePaused = invokeBoolean(server, isNetworkPausedMethod)
+        val paused = corePaused || monitor.isNetworkPaused
+        val coreInterface = invokeString(server, defaultInterfaceNameMethod)
+        val iface = coreInterface.ifEmpty { monitor.currentInterfaceName }
+        return paused to iface
+    }
+
     internal fun getTraffic(): Map<String, Long> {
         val server = commandServer ?: return ZERO_TRAFFIC
         if (destroyed.get() || revoked.get()) return ZERO_TRAFFIC
@@ -117,6 +211,7 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
 
     /** The sole owner of native teardown. Never called synchronously inside a Go callback. */
     internal fun shutdownOnWorker(error: String? = null) {
+        unregisterIdleReceiver()
         if (NativeRuntime.service === this && NativeRuntime.snapshot()["state"] != "disconnected") {
             NativeRuntime.publish("disconnecting")
         }
@@ -151,10 +246,12 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
 
     override fun onDestroy() {
         destroyed.set(true)
+        unregisterIdleReceiver()
         NativeRuntime.worker.execute {
             // Idempotent cleanup also covers a host calling stopService directly.
-            val state = NativeRuntime.snapshot()["state"]
-            val preserveError = if (state == "error") NativeRuntime.snapshot()["message"] else null
+            val snapshot = NativeRuntime.snapshot()
+            val state = snapshot["state"]
+            val preserveError = if (state == "error") snapshot["message"] as? String else null
             shutdownOnWorker(preserveError)
             if (NativeRuntime.service === this) NativeRuntime.service = null
             val completions = stopCompletions.toList()
@@ -263,10 +360,22 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
         private val connectedAtMethod by lazy {
             runCatching { CommandServer::class.java.getMethod("connectedAtMillis") }.getOrNull()
         }
+        private val isNetworkPausedMethod by lazy {
+            runCatching { CommandServer::class.java.getMethod("isNetworkPaused") }.getOrNull()
+        }
+        private val defaultInterfaceNameMethod by lazy {
+            runCatching { CommandServer::class.java.getMethod("defaultInterfaceName") }.getOrNull()
+        }
 
         internal fun invokeCounter(target: Any, method: java.lang.reflect.Method?): Long =
             runCatching { (method?.invoke(target) as? Number)?.toLong() }
                 .getOrNull()
                 ?.coerceAtLeast(0L) ?: 0L
+
+        internal fun invokeBoolean(target: Any, method: java.lang.reflect.Method?): Boolean =
+            runCatching { method?.invoke(target) as? Boolean }.getOrNull() ?: false
+
+        internal fun invokeString(target: Any, method: java.lang.reflect.Method?): String =
+            runCatching { method?.invoke(target) as? String }.getOrNull().orEmpty()
     }
 }

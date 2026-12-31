@@ -40,10 +40,17 @@ repository is `idy/sing-box-flutter`. Native core inputs are pinned in
   Returns null when the start request is accepted; connection state comes from events.
   Do not report connected until the native core and tunnel have started successfully.
 - `stop`: stops the VPN and releases resources. Returns null.
-- `getStatus`: returns a status event map.
+- `getStatus`: returns a status event map. Backends may also include truthful
+  `networkPaused` (bool) and `defaultInterface` (non-empty physical interface
+  name) fields when connected. On Apple Network Extension backends, an
+  unresponsive extension while the OS reports connected surfaces an `error`
+  status rather than silently reporting `connected`.
 - `getTraffic`: returns `{uploadBytes: int, downloadBytes: int, connectedAt: int}`
   with monotonic byte totals for the active tunnel and Unix epoch milliseconds
   when it connected (all zero when disconnected or unavailable).
+- `resetNetwork`: resets active network sockets, endpoints, and DNS caches on
+  the running tunnel. Completes as a no-op when disconnected or on backends that
+  manage network recovery automatically. Returns null.
 
 Initialize must complete before all methods except `getVersion`. Methods must report
 errors rather than silently simulating a connection. The VPN survives Flutter event
@@ -54,13 +61,15 @@ the engine's native interface monitoring rather than a persistent OS VPN service
 
 ## Events
 
-Status: `{type: 'status', state: String, message?: String}`. Allowed states:
-`disconnected`, `connecting`, `connected`, `disconnecting`, `error`.
+Status: `{type: 'status', state: String, message?: String, networkPaused?: bool, defaultInterface?: String}`.
+Allowed states: `disconnected`, `connecting`, `connected`, `disconnecting`, `error`.
 A new subscriber receives the current status. The error message is bounded and must
 not contain complete configs or credentials. The initial status is disconnected.
 
-Log: `{type: 'log', level: String, message: String}`. Optional in the first release.
-Do not forward unredacted upstream auth URLs, keys, or configuration dumps as logs.
+Log: `{type: 'log', level: String, message: String}`. Backends may emit fixed,
+credential-free lifecycle events (`default_interface_changed`, `sleep`, `wake`,
+`network_reset`, `network_paused`) at `info` level. Do not forward unredacted
+upstream auth URLs, keys, IP addresses, or configuration dumps as logs.
 
 ## Linux process backend
 

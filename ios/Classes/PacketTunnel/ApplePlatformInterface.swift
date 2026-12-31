@@ -11,18 +11,46 @@ import NetworkExtension
 
 final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandServerHandlerProtocol {
     private weak var provider: SingBoxPacketTunnelProvider?
+    private let onLifecycleEvent: ((String) -> Void)?
+    private let clock: () -> TimeInterval
     private let lock = NSLock()
     private let monitorQueue = DispatchQueue(label: "dev.idy.sing_box_flutter.network-monitor")
     private let settingsQueue = DispatchQueue(label: "dev.idy.sing_box_flutter.network-settings")
     private var monitor: NWPathMonitor?
+    private var listener: LibboxInterfaceUpdateListenerProtocol?
     private var currentPath: Network.NWPath?
     private var networkSettings: NEPacketTunnelNetworkSettings?
+    private var ownInterfaces = Set<String>()
+    private var currentDefaultInterfaceName = ""
+    private var currentDefaultInterfaceIndex: Int32 = -1
+    private var lastNonEmptyInterfaceName = ""
+    private var networkPaused = false
+    private var hasPublishedPath = false
+    private var lastDNSCacheClearTime: TimeInterval = -.infinity
 
-    init(provider: SingBoxPacketTunnelProvider) { self.provider = provider }
+    init(
+        provider: SingBoxPacketTunnelProvider,
+        onLifecycleEvent: ((String) -> Void)? = nil,
+        clock: @escaping () -> TimeInterval = { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000.0 }
+    ) {
+        self.provider = provider
+        self.onLifecycleEvent = onLifecycleEvent
+        self.clock = clock
+    }
 
     var hasTunnel: Bool {
         lock.lock(); defer { lock.unlock() }
         return networkSettings != nil
+    }
+
+    var defaultInterfaceName: String {
+        lock.lock(); defer { lock.unlock() }
+        return currentDefaultInterfaceName
+    }
+
+    var isNetworkPaused: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return networkPaused
     }
 
     func openTun(_ options: LibboxTunOptionsProtocol?, ret0_: UnsafeMutablePointer<Int32>?) throws {
@@ -113,23 +141,12 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
         lock.lock()
         guard self.monitor == nil else { lock.unlock(); throw TunnelFailure.busy }
         self.monitor = monitor
+        self.listener = listener
         lock.unlock()
         let firstPath = DispatchSemaphore(value: 0)
         monitor.pathUpdateHandler = { [weak self, weak monitor] path in
             guard let self, let monitor else { return }
-            self.lock.lock()
-            guard self.monitor === monitor else { self.lock.unlock(); return }
-            self.currentPath = path
-            self.lock.unlock()
-            listener.updateNetworkPath(self.describe(path))
-            // availableInterfaces is ordered by system preference. Follow the
-            // official adapter even while a cellular path requires connection.
-            let interface = path.availableInterfaces.first
-            if path.status == .satisfied, let interface {
-                listener.updateDefaultInterface(interface.name, interfaceIndex: Int32(interface.index), isExpensive: path.isExpensive, isConstrained: path.isConstrained)
-            } else {
-                listener.updateDefaultInterface("", interfaceIndex: -1, isExpensive: false, isConstrained: false)
-            }
+            self.publish(path: path, expectedMonitor: monitor, force: false)
             firstPath.signal()
         }
         monitor.start(queue: monitorQueue)
@@ -141,11 +158,98 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
 
     func closeDefaultInterfaceMonitor(_ listener: LibboxInterfaceUpdateListenerProtocol?) throws { resetMonitor() }
 
+    func renotifyCurrentPath() {
+        lock.lock()
+        let currentMonitor = monitor
+        let cachedPath = currentPath
+        lock.unlock()
+        guard let currentMonitor else { return }
+        monitorQueue.async { [weak self, weak currentMonitor] in
+            guard let self, let currentMonitor else { return }
+            let livePath = currentMonitor.currentPath
+            let pathToPublish = (livePath.status == .unsatisfied && livePath.availableInterfaces.isEmpty) ? (cachedPath ?? livePath) : livePath
+            self.publish(path: pathToPublish, expectedMonitor: currentMonitor, force: true)
+        }
+    }
+
+    private func publish(path: Network.NWPath, expectedMonitor: NWPathMonitor, force: Bool) {
+        let policyStatus = Self.policyStatus(path.status)
+        let candidates = path.availableInterfaces.map {
+            ApplePathPolicy.PathInterface(name: $0.name, index: Int32($0.index))
+        }
+
+        lock.lock()
+        guard self.monitor === expectedMonitor, let listener = self.listener else {
+            lock.unlock()
+            return
+        }
+        self.currentPath = path
+        let owned = self.ownInterfaces
+        let selected = ApplePathPolicy.selectPhysicalInterface(
+            status: policyStatus,
+            availableInterfaces: candidates,
+            ownInterfaces: owned
+        )
+        let previousInterface = self.currentDefaultInterfaceName
+        let previousIndex = self.currentDefaultInterfaceIndex
+        let previousNonEmpty = self.lastNonEmptyInterfaceName
+        let wasPaused = self.networkPaused
+        let hadPublished = self.hasPublishedPath
+
+        let nextInterface = selected?.name ?? ""
+        let nextIndex = selected?.index ?? -1
+        let nextPaused = selected == nil
+        let interfaceChanged = nextInterface != previousInterface || nextIndex != previousIndex
+        let shouldFlushDNS = ApplePathPolicy.shouldClearDNSCache(
+            previousNonEmptyInterface: previousNonEmpty,
+            nextInterface: nextInterface,
+            wasPaused: wasPaused
+        )
+
+        self.currentDefaultInterfaceName = nextInterface
+        self.currentDefaultInterfaceIndex = nextIndex
+        if !nextInterface.isEmpty {
+            self.lastNonEmptyInterfaceName = nextInterface
+        }
+        self.networkPaused = nextPaused
+        self.hasPublishedPath = true
+        lock.unlock()
+
+        listener.updateNetworkPath(self.describe(path))
+        if let selected {
+            listener.updateDefaultInterface(
+                selected.name,
+                interfaceIndex: selected.index,
+                isExpensive: path.isExpensive,
+                isConstrained: path.isConstrained
+            )
+            if hadPublished && interfaceChanged {
+                onLifecycleEvent?("default_interface_changed")
+            }
+            if shouldFlushDNS {
+                clearDNSCacheDebounced()
+            }
+        } else {
+            listener.updateDefaultInterface("", interfaceIndex: -1, isExpensive: false, isConstrained: false)
+            if !wasPaused || (force && nextPaused) {
+                if !wasPaused {
+                    onLifecycleEvent?("network_paused")
+                }
+            }
+        }
+    }
+
     private func resetMonitor() {
         lock.lock()
         let old = monitor
         monitor = nil
+        listener = nil
         currentPath = nil
+        currentDefaultInterfaceName = ""
+        currentDefaultInterfaceIndex = -1
+        lastNonEmptyInterfaceName = ""
+        networkPaused = false
+        hasPublishedPath = false
         lock.unlock()
         old?.pathUpdateHandler = nil
         old?.cancel()
@@ -156,9 +260,10 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
     func getInterfaces() throws -> LibboxNetworkInterfaceIteratorProtocol {
         lock.lock()
         let path = currentPath
+        let owned = ownInterfaces
         lock.unlock()
         guard let path else { throw TunnelFailure(code: "network_monitor_unavailable", message: "The network path monitor is not running.") }
-        guard path.status == .satisfied else { return NetworkInterfaceIterator([]) }
+        guard ApplePathPolicy.isUsable(Self.policyStatus(path.status)) else { return NetworkInterfaceIterator([]) }
         var addressList: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&addressList) == 0 else {
             throw TunnelFailure(code: "interfaces_unavailable", message: "System network interfaces could not be enumerated.")
@@ -180,7 +285,10 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
             }
             cursor = entry.ifa_next
         }
-        let interfaces = path.availableInterfaces.map { interface -> LibboxNetworkInterface in
+        let physicalInterfaces = path.availableInterfaces.filter {
+            !ApplePathPolicy.isVirtualTunnelInterface($0.name, ownInterfaces: owned)
+        }
+        let interfaces = physicalInterfaces.map { interface -> LibboxNetworkInterface in
             let value = LibboxNetworkInterface()
             value.name = interface.name
             value.index = Int32(interface.index)
@@ -220,13 +328,49 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
         return String(cString: host).components(separatedBy: "%")[0] + "/" + String(bits)
     }
 
+    private static func policyStatus(_ status: Network.NWPath.Status) -> ApplePathPolicy.PathStatus {
+        switch status {
+        case .satisfied: return .satisfied
+        case .requiresConnection: return .requiresConnection
+        case .unsatisfied: return .unsatisfied
+        @unknown default: return .unsatisfied
+        }
+    }
+
     private func describe(_ path: Network.NWPath) -> String {
-        let state = path.status == .satisfied ? "satisfied" : "unavailable"
+        let state: String
+        switch path.status {
+        case .satisfied: state = "satisfied"
+        case .requiresConnection: state = "requires_connection"
+        case .unsatisfied: state = "unsatisfied"
+        @unknown default: state = "unavailable"
+        }
         return state + " " + path.availableInterfaces.map { "\($0.name)#\($0.index)" }.joined(separator: ",")
             + " expensive=\(path.isExpensive) constrained=\(path.isConstrained)"
     }
 
     func clearDNSCache() {
+        clearDNSCacheDebounced()
+    }
+
+    func clearDNSCacheDebounced(minimumInterval: TimeInterval = ApplePathPolicy.defaultDNSCacheDebounceInterval) {
+        lock.lock()
+        guard networkSettings != nil else {
+            lock.unlock()
+            return
+        }
+        let now = clock()
+        guard ApplePathPolicy.shouldAllowDebouncedAction(
+            lastActionTime: lastDNSCacheClearTime,
+            now: now,
+            minimumInterval: minimumInterval
+        ) else {
+            lock.unlock()
+            return
+        }
+        lastDNSCacheClearTime = now
+        lock.unlock()
+
         // DNS cache invalidation has no throwing API in libbox. Fail the tunnel if restoring
         // settings fails, instead of silently continuing without its DNS/routing policy.
         settingsQueue.async { [weak self] in
@@ -240,16 +384,25 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
             do {
                 try self.apply(nil, to: provider)
                 try self.apply(settings, to: provider)
-            } catch { provider.failFromPlatform() }
+            } catch {
+                self.lock.lock()
+                let stillActive = self.networkSettings != nil
+                self.lock.unlock()
+                if stillActive {
+                    provider.failFromPlatform()
+                }
+            }
         }
     }
 
     func reset() {
         resetMonitor()
-        settingsQueue.sync {}
         lock.lock()
         networkSettings = nil
+        ownInterfaces.removeAll()
+        lastDNSCacheClearTime = -.infinity
         lock.unlock()
+        settingsQueue.sync {}
     }
 
     func usePlatformAutoDetectControl() -> Bool { false }
@@ -265,7 +418,21 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
         return "sing-box-ios"
         #endif
     }
-    func registerMyInterface(_ name: String?) {} // No privileged helper; NE owns the utun.
+    func registerMyInterface(_ name: String?) {
+        guard let name, !name.isEmpty else { return }
+        lock.lock()
+        let inserted = ownInterfaces.insert(name).inserted
+        let currentMonitor = monitor
+        let cachedPath = currentPath
+        lock.unlock()
+        guard inserted, let currentMonitor, let cachedPath else { return }
+        // RegisterMyInterface can run under native route/start locks. Refresh
+        // asynchronously so the Go listener is never called back synchronously.
+        monitorQueue.async { [weak self, weak currentMonitor] in
+            guard let self, let currentMonitor else { return }
+            self.publish(path: cachedPath, expectedMonitor: currentMonitor, force: false)
+        }
+    }
 
     func findConnectionOwner(_ ipProtocol: Int32, sourceAddress: String?, sourcePort: Int32, destinationAddress: String?, destinationPort: Int32) throws -> LibboxConnectionOwner { throw TunnelFailure.unsupported }
     func send(_ notification: LibboxNotification?) throws { throw TunnelFailure.unsupported }
