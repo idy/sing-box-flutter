@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idy.sing_box_flutter
 
+import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.NetworkInfo
@@ -156,7 +158,7 @@ class SingBoxFlutterPluginTest {
     }
 
     @Test
-    fun dozeBroadcastPausesOnIdleWakesAndResetsOnExitAndUnregistersOnDestroy() {
+    fun dozeBroadcastPausesOnIdleWakesWithoutRedundantResetAndUnregistersOnDestroy() {
         val sink = RecordingSink()
         plugin.onListen(null, sink)
         shadowOf(Looper.getMainLooper()).idle()
@@ -171,7 +173,12 @@ class SingBoxFlutterPluginTest {
         service.wakeOverride = { wakes++ }
         service.resetNetworkOverride = { resets++ }
 
+        // Simulate an active connected session so Doze pause/wake also exercises widget sync.
+        val connectedAt = 1_700_000_000_500L
+        service.publishRuntimeState("connected", connectedAt, updatedAtMs = 1000L)
+
         val pm = service.getSystemService(PowerManager::class.java)
+        val prefs = service.getSharedPreferences(SingBoxVpnService.RUNTIME_STATE_PREFS, Context.MODE_PRIVATE)
         try {
             // ShadowPowerManager.setIsDeviceIdleMode automatically broadcasts ACTION_DEVICE_IDLE_MODE_CHANGED.
             shadowOf(pm).setIsDeviceIdleMode(true)
@@ -181,6 +188,8 @@ class SingBoxFlutterPluginTest {
             assertEquals(1, pauses)
             assertEquals(0, wakes)
             assertEquals(0, resets)
+            assertEquals("paused", prefs.getString(SingBoxVpnService.EXTRA_STATUS, null))
+            assertEquals(connectedAt, prefs.getLong(SingBoxVpnService.EXTRA_CONNECTED_AT_MS, -1L))
 
             shadowOf(pm).setIsDeviceIdleMode(false)
             shadowOf(Looper.getMainLooper()).idle()
@@ -188,15 +197,18 @@ class SingBoxFlutterPluginTest {
             shadowOf(Looper.getMainLooper()).idle()
             assertEquals(1, pauses)
             assertEquals(1, wakes)
-            assertEquals(1, resets)
+            // Engine Wake() already calls ResetNetwork(); service must not double-reset.
+            assertEquals(0, resets)
+            assertEquals("connected", prefs.getString(SingBoxVpnService.EXTRA_STATUS, null))
+            assertEquals(connectedAt, prefs.getLong(SingBoxVpnService.EXTRA_CONNECTED_AT_MS, -1L))
 
             // Explicit resetNetwork forwards through NativeRuntime to the active service.
             NativeRuntime.worker.submit { NativeRuntime.resetNetwork() }.get(5, TimeUnit.SECONDS)
             shadowOf(Looper.getMainLooper()).idle()
-            assertEquals(2, resets)
+            assertEquals(1, resets)
 
             val logMessages = sink.events.filter { it["type"] == "log" }.map { it["message"] }
-            assertEquals(listOf("sleep", "wake", "network_reset", "network_reset"), logMessages)
+            assertEquals(listOf("sleep", "wake", "network_reset"), logMessages)
         } finally {
             controller.destroy()
             NativeRuntime.worker.submit {}.get(5, TimeUnit.SECONDS)
@@ -212,7 +224,108 @@ class SingBoxFlutterPluginTest {
         assertEquals(1, pauses)
         // Reset without an active service is a safe no-op.
         NativeRuntime.worker.submit { NativeRuntime.resetNetwork() }.get(5, TimeUnit.SECONDS)
-        assertEquals(2, resets)
+        assertEquals(1, resets)
+    }
+
+    @Test
+    fun runtimeStatePersistsAndBroadcastsOnStopRevokeDestroyAndCoreError() {
+        val controller = Robolectric.buildService(SingBoxVpnService::class.java).create()
+        val service = controller.get()
+        val app = shadowOf(service.application)
+        val expectedAction = "${service.packageName}${SingBoxVpnService.ACTION_VPN_STATE_CHANGED_SUFFIX}"
+        val prefs = service.getSharedPreferences(SingBoxVpnService.RUNTIME_STATE_PREFS, Context.MODE_PRIVATE)
+        val connectedAt = 1_700_000_123_456L
+
+        try {
+            val beforeStop = app.broadcastIntents.size
+            service.publishRuntimeState("connecting", 0L, updatedAtMs = 100L)
+            service.publishRuntimeState("connected", connectedAt, updatedAtMs = 200L)
+            assertEquals("connected", prefs.getString(SingBoxVpnService.EXTRA_STATUS, null))
+            assertEquals(connectedAt, prefs.getLong(SingBoxVpnService.EXTRA_CONNECTED_AT_MS, -1L))
+            assertEquals(200L, prefs.getLong(SingBoxVpnService.EXTRA_UPDATED_AT_MS, -1L))
+
+            // Notification "Disconnect" button delivers ACTION_STOP even when UI is gone.
+            service.onStartCommand(Intent(service, SingBoxVpnService::class.java).setAction(SingBoxVpnService.ACTION_STOP), 0, 1)
+            NativeRuntime.worker.submit {}.get(5, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertEquals("disconnected", prefs.getString(SingBoxVpnService.EXTRA_STATUS, null))
+            assertEquals(0L, prefs.getLong(SingBoxVpnService.EXTRA_CONNECTED_AT_MS, -1L))
+            assertTrue(prefs.getLong(SingBoxVpnService.EXTRA_UPDATED_AT_MS, 0L) > 0L)
+
+            val broadcasts = app.broadcastIntents.drop(beforeStop).filter { it.action == expectedAction }
+            assertEquals(listOf("connecting", "connected", "disconnecting", "disconnected"), broadcasts.map { it.getStringExtra(SingBoxVpnService.EXTRA_STATUS) })
+            assertTrue(broadcasts.all { it.`package` == service.packageName })
+            assertEquals(connectedAt, broadcasts[1].getLongExtra(SingBoxVpnService.EXTRA_CONNECTED_AT_MS, -1L))
+            assertEquals(0L, broadcasts[3].getLongExtra(SingBoxVpnService.EXTRA_CONNECTED_AT_MS, -1L))
+            assertTrue(broadcasts[3].getLongExtra(SingBoxVpnService.EXTRA_UPDATED_AT_MS, 0L) > 0L)
+        } finally {
+            controller.destroy()
+            NativeRuntime.worker.submit {}.get(5, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+
+        // Verify onRevoke() also persists and broadcasts disconnected.
+        val revokeController = Robolectric.buildService(SingBoxVpnService::class.java).create()
+        val revokeService = revokeController.get()
+        val revokeApp = shadowOf(revokeService.application)
+        val revokePrefs = revokeService.getSharedPreferences(SingBoxVpnService.RUNTIME_STATE_PREFS, Context.MODE_PRIVATE)
+        try {
+            revokeService.publishRuntimeState("connected", connectedAt, updatedAtMs = 300L)
+            val beforeRevoke = revokeApp.broadcastIntents.size
+            revokeService.dispatchRevoke()
+            NativeRuntime.worker.submit {}.get(5, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertEquals("disconnected", revokePrefs.getString(SingBoxVpnService.EXTRA_STATUS, null))
+            assertEquals(0L, revokePrefs.getLong(SingBoxVpnService.EXTRA_CONNECTED_AT_MS, -1L))
+            assertEquals("error", NativeRuntime.snapshot()["state"])
+            val revokeBroadcasts = revokeApp.broadcastIntents.drop(beforeRevoke).filter { it.action == expectedAction }
+            assertEquals(listOf("disconnecting", "disconnected"), revokeBroadcasts.map { it.getStringExtra(SingBoxVpnService.EXTRA_STATUS) })
+            assertTrue(revokeBroadcasts.all { it.`package` == revokeService.packageName })
+        } finally {
+            revokeController.destroy()
+            NativeRuntime.worker.submit {}.get(5, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+
+        // Verify core error shutdown also persists and broadcasts disconnected.
+        val errorController = Robolectric.buildService(SingBoxVpnService::class.java).create()
+        val errorService = errorController.get()
+        val errorApp = shadowOf(errorService.application)
+        val errorPrefs = errorService.getSharedPreferences(SingBoxVpnService.RUNTIME_STATE_PREFS, Context.MODE_PRIVATE)
+        try {
+            errorService.publishRuntimeState("connected", connectedAt, updatedAtMs = 350L)
+            val beforeError = errorApp.broadcastIntents.size
+            NativeRuntime.worker.submit { errorService.shutdownOnWorker("Core failed.") }.get(5, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertEquals("disconnected", errorPrefs.getString(SingBoxVpnService.EXTRA_STATUS, null))
+            assertEquals(0L, errorPrefs.getLong(SingBoxVpnService.EXTRA_CONNECTED_AT_MS, -1L))
+            assertEquals("error", NativeRuntime.snapshot()["state"])
+            val errorBroadcasts = errorApp.broadcastIntents.drop(beforeError).filter { it.action == expectedAction }
+            assertEquals(listOf("disconnecting", "disconnected"), errorBroadcasts.map { it.getStringExtra(SingBoxVpnService.EXTRA_STATUS) })
+        } finally {
+            errorController.destroy()
+            NativeRuntime.worker.submit {}.get(5, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+
+        // Verify direct onDestroy() while connected also persists and broadcasts disconnected.
+        val destroyController = Robolectric.buildService(SingBoxVpnService::class.java).create()
+        val destroyService = destroyController.get()
+        val destroyApp = shadowOf(destroyService.application)
+        val destroyPrefs = destroyService.getSharedPreferences(SingBoxVpnService.RUNTIME_STATE_PREFS, Context.MODE_PRIVATE)
+        destroyService.publishRuntimeState("connected", connectedAt, updatedAtMs = 400L)
+        val beforeDestroy = destroyApp.broadcastIntents.size
+        destroyController.destroy()
+        NativeRuntime.worker.submit {}.get(5, TimeUnit.SECONDS)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals("disconnected", destroyPrefs.getString(SingBoxVpnService.EXTRA_STATUS, null))
+        assertEquals(0L, destroyPrefs.getLong(SingBoxVpnService.EXTRA_CONNECTED_AT_MS, -1L))
+        val destroyBroadcasts = destroyApp.broadcastIntents.drop(beforeDestroy).filter { it.action == expectedAction }
+        assertEquals(listOf("disconnecting", "disconnected"), destroyBroadcasts.map { it.getStringExtra(SingBoxVpnService.EXTRA_STATUS) })
     }
 
     @Test

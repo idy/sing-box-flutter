@@ -40,7 +40,16 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
     private val destroyed = AtomicBoolean(false)
     private val revoked = AtomicBoolean(false)
     private val idleReceiverRegistered = AtomicBoolean(false)
+    private val runtimeStateLock = Any()
+    private var currentRuntimeStatus: String? = null
+    private var connectedAtMs: Long = 0L
     private var sessionName = "sing-box"
+
+    internal data class NetworkHealth(
+        val networkPaused: Boolean,
+        val devicePaused: Boolean,
+        val defaultInterface: String,
+    )
 
     // Test-only seams for Robolectric lifecycle verification without loading JNI.
     internal var pauseOverride: (() -> Unit)? = null
@@ -86,7 +95,13 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            NativeRuntime.worker.execute { NativeRuntime.stop() }
+            NativeRuntime.worker.execute {
+                if (NativeRuntime.service === this) {
+                    NativeRuntime.stop()
+                } else {
+                    shutdownOnWorker()
+                }
+            }
             return START_NOT_STICKY
         }
         // Must enter foreground before waiting for the serialized Go startup.
@@ -97,6 +112,7 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
             NativeRuntime.worker.execute { shutdownOnWorker("Android could not create the VPN foreground notification.") }
             return START_NOT_STICKY
         }
+        publishRuntimeState("connecting", 0L)
         val request = NativeRuntime.takeStart()
         NativeRuntime.worker.execute {
             if (request == null || !NativeRuntime.isCurrent(request) || destroyed.get() || revoked.get()) {
@@ -130,8 +146,11 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
                 shutdownOnWorker()
                 return
             }
+            val nativeConnectedAt = invokeCounter(server, connectedAtMethod)
+            val connectedAt = if (nativeConnectedAt > 0L) nativeConnectedAt else System.currentTimeMillis()
             showNotification("Connected")
             NativeRuntime.publish("connected")
+            publishRuntimeState("connected", connectedAt)
         } catch (failure: NativeFailure) {
             shutdownOnWorker(failure.message)
         } catch (_: LinkageError) {
@@ -152,20 +171,30 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
                     val server = commandServer ?: return@execute
                     runCatching { server.pause() }
                 }
+                val activeConnectedAt = synchronized(runtimeStateLock) {
+                    if (currentRuntimeStatus == "connected") connectedAtMs else null
+                }
+                if (activeConnectedAt != null) {
+                    publishRuntimeState("paused", activeConnectedAt)
+                }
                 NativeRuntime.publishLog("info", "sleep")
             } else {
                 val wakeHook = wakeOverride
-                val resetHook = resetNetworkOverride
-                if (wakeHook != null || resetHook != null) {
-                    wakeHook?.invoke()
-                    resetHook?.invoke()
+                if (wakeHook != null) {
+                    wakeHook()
                 } else {
                     val server = commandServer ?: return@execute
+                    // native/mobile/engine.go Wake() already invokes ResetNetwork().
                     runCatching { server.wake() }
-                    runCatching { server.resetNetwork() }
+                }
+                val activeConnectedAt = synchronized(runtimeStateLock) {
+                    if (currentRuntimeStatus == "paused" || currentRuntimeStatus == "connected") connectedAtMs else null
+                }
+                if (activeConnectedAt != null) {
+                    val nextStatus = if (platform.networkMonitor.isNetworkPaused) "paused" else "connected"
+                    publishRuntimeState(nextStatus, activeConnectedAt)
                 }
                 NativeRuntime.publishLog("info", "wake")
-                NativeRuntime.publishLog("info", "network_reset")
             }
         }
     }
@@ -183,15 +212,16 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
         NativeRuntime.publishLog("info", "network_reset")
     }
 
-    internal fun networkHealth(): Pair<Boolean, String>? {
+    internal fun networkHealth(): NetworkHealth? {
         val server = commandServer ?: return null
         if (destroyed.get() || revoked.get()) return null
         val monitor = platform.networkMonitor
         val corePaused = invokeBoolean(server, isNetworkPausedMethod)
         val paused = corePaused || monitor.isNetworkPaused
+        val devicePaused = invokeBoolean(server, isDevicePausedMethod)
         val coreInterface = invokeString(server, defaultInterfaceNameMethod)
         val iface = coreInterface.ifEmpty { monitor.currentInterfaceName }
-        return paused to iface
+        return NetworkHealth(paused, devicePaused, iface)
     }
 
     internal fun getTraffic(): Map<String, Long> {
@@ -212,8 +242,14 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
     /** The sole owner of native teardown. Never called synchronously inside a Go callback. */
     internal fun shutdownOnWorker(error: String? = null) {
         unregisterIdleReceiver()
+        val wasActive = synchronized(runtimeStateLock) {
+            currentRuntimeStatus == "connecting" || currentRuntimeStatus == "connected" || currentRuntimeStatus == "paused"
+        }
         if (NativeRuntime.service === this && NativeRuntime.snapshot()["state"] != "disconnected") {
             NativeRuntime.publish("disconnecting")
+        }
+        if (wasActive) {
+            publishRuntimeState("disconnecting", 0L)
         }
         val server = commandServer
         commandServer = null
@@ -229,11 +265,33 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
             val message = error ?: if (closeFailed) "The VPN stopped, but a native resource reported a cleanup failure." else null
             if (message == null) NativeRuntime.publish("disconnected") else NativeRuntime.publish("error", message)
         }
+        publishRuntimeState("disconnected", 0L)
         stopForeground(STOP_FOREGROUND_REMOVE)
         // NativeRuntime rejects starts while this instance exists. All delivered startIds
         // therefore belong to this same lifecycle; a newer STOP must not cancel destruction
         // and leave MethodChannel stop completions waiting forever.
         stopSelf()
+    }
+
+    internal fun publishRuntimeState(
+        status: String,
+        connectedAtMs: Long = 0L,
+        updatedAtMs: Long = System.currentTimeMillis(),
+        force: Boolean = false,
+    ) {
+        val effectiveConnectedAtMs = when (status) {
+            "connected", "paused" -> connectedAtMs.coerceAtLeast(0L)
+            else -> 0L
+        }
+        val shouldEmit = synchronized(runtimeStateLock) {
+            val changed = force || currentRuntimeStatus != status || this.connectedAtMs != effectiveConnectedAtMs
+            currentRuntimeStatus = status
+            this.connectedAtMs = effectiveConnectedAtMs
+            changed
+        }
+        if (shouldEmit) {
+            persistAndBroadcastRuntimeState(this, status, effectiveConnectedAtMs, updatedAtMs)
+        }
     }
 
     override fun onRevoke() {
@@ -243,6 +301,8 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
         // super.onRevoke() calls stopSelf(); teardown is serialized above and onDestroy below.
         super.onRevoke()
     }
+
+    internal fun dispatchRevoke() = onRevoke()
 
     override fun onDestroy() {
         destroyed.set(true)
@@ -340,7 +400,12 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
 
     companion object {
         internal const val ACTION_START = "dev.idy.sing_box_flutter.START"
-        private const val ACTION_STOP = "dev.idy.sing_box_flutter.STOP"
+        internal const val ACTION_STOP = "dev.idy.sing_box_flutter.STOP"
+        const val RUNTIME_STATE_PREFS = "singbox_vpn_runtime_state"
+        const val ACTION_VPN_STATE_CHANGED_SUFFIX = ".SINGBOX_VPN_STATE_CHANGED"
+        const val EXTRA_STATUS = "status"
+        const val EXTRA_CONNECTED_AT_MS = "connected_at_ms"
+        const val EXTRA_UPDATED_AT_MS = "updated_at_ms"
         private const val CHANNEL_ID = "dev.idy.sing_box_flutter.vpn"
         private const val NOTIFICATION_ID = 0x5342
         internal val ZERO_TRAFFIC: Map<String, Long> = mapOf(
@@ -348,6 +413,36 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
             "downloadBytes" to 0L,
             "connectedAt" to 0L,
         )
+
+        internal fun persistAndBroadcastRuntimeState(
+            context: Context,
+            status: String,
+            connectedAtMs: Long,
+            updatedAtMs: Long = System.currentTimeMillis(),
+        ) {
+            val effectiveConnectedAtMs = when (status) {
+                "connected", "paused" -> connectedAtMs.coerceAtLeast(0L)
+                else -> 0L
+            }
+            runCatching {
+                context.getSharedPreferences(RUNTIME_STATE_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(EXTRA_STATUS, status)
+                    .putLong(EXTRA_CONNECTED_AT_MS, effectiveConnectedAtMs)
+                    .putLong(EXTRA_UPDATED_AT_MS, updatedAtMs)
+                    .apply()
+            }
+            runCatching {
+                val pkg = context.packageName
+                val intent = Intent("$pkg$ACTION_VPN_STATE_CHANGED_SUFFIX").apply {
+                    setPackage(pkg)
+                    putExtra(EXTRA_STATUS, status)
+                    putExtra(EXTRA_CONNECTED_AT_MS, effectiveConnectedAtMs)
+                    putExtra(EXTRA_UPDATED_AT_MS, updatedAtMs)
+                }
+                context.sendBroadcast(intent)
+            }
+        }
 
         // Selected cores expose monotonic traffic counters on CommandServer.
         // Cached reflection keeps legacy upstream libbox AARs source-compatible.
@@ -362,6 +457,9 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
         }
         private val isNetworkPausedMethod by lazy {
             runCatching { CommandServer::class.java.getMethod("isNetworkPaused") }.getOrNull()
+        }
+        private val isDevicePausedMethod by lazy {
+            runCatching { CommandServer::class.java.getMethod("isDevicePaused") }.getOrNull()
         }
         private val defaultInterfaceNameMethod by lazy {
             runCatching { CommandServer::class.java.getMethod("defaultInterfaceName") }.getOrNull()

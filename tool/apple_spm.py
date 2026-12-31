@@ -73,6 +73,8 @@ def _manifest(target: str, mode: str, digest: str) -> bytes:
     def swift_target(name: str, dependencies: list[str], extension: bool = False) -> str:
         settings = common + (['.unsafeFlags(["-application-extension"])'] if extension else [])
         linker = links if extension or not ne else ['.linkedFramework("NetworkExtension")']
+        if extension:
+            linker = linker + ['.linkedFramework("WidgetKit")']
         return f'''        .target(name: "{name}", dependencies: [{', '.join(dependencies)}],
                 resources: [.process("PrivacyInfo.xcprivacy")],
                 swiftSettings: [{', '.join(settings)}],

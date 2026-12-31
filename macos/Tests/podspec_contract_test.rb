@@ -123,6 +123,7 @@ Dir.mktmpdir('sing box macos pod contract ') do |directory|
   raise 'NE plugin links Go' unless plugin.dependencies.map(&:name).sort == ['FlutterMacOS', 'sing_box_flutter/Shared']
   provider = selected.subspec_by_name('sing_box_flutter/PacketTunnel').consumer(:osx)
   raise 'NE extension links Flutter' unless provider.dependencies.map(&:name).sort == ['sing_box_flutter/Core', 'sing_box_flutter/Shared']
+  raise 'PacketTunnel missing weak WidgetKit link' unless provider.weak_frameworks.include?('WidgetKit')
   core = selected.subspec_by_name('sing_box_flutter/Core').consumer(:osx)
   raise 'Host-local static artifact must not be copied' unless core.vendored_frameworks.empty? && core.pod_target_xcconfig['FRAMEWORK_SEARCH_PATHS[sdk=macosx*]'].include?(framework.to_s)
   raise 'Native fingerprint flag absent' unless core.pod_target_xcconfig['OTHER_SWIFT_FLAGS'].include?('SINGBOX_SELECTABLE_CORE')

@@ -44,7 +44,10 @@ final class VpnStatus extends SingBoxEvent {
   const VpnStatus({
     required this.state,
     this.message,
+    this.status,
     this.networkPaused = false,
+    this.devicePaused = false,
+    this.reasserting = false,
     this.defaultInterface,
   });
 
@@ -52,11 +55,17 @@ final class VpnStatus extends SingBoxEvent {
   factory VpnStatus.fromMap(Map<Object?, Object?> value) {
     final name = value['state'];
     final message = value['message'];
+    final status = value['status'];
     final networkPaused = value['networkPaused'];
+    final devicePaused = value['devicePaused'];
+    final reasserting = value['reasserting'];
     final defaultInterface = value['defaultInterface'];
     if (name is! String ||
         (message != null && message is! String) ||
+        (status != null && status is! String) ||
         (networkPaused != null && networkPaused is! bool) ||
+        (devicePaused != null && devicePaused is! bool) ||
+        (reasserting != null && reasserting is! bool) ||
         (defaultInterface != null && defaultInterface is! String)) {
       throw const FormatException('Malformed native VPN status.');
     }
@@ -65,11 +74,17 @@ final class VpnStatus extends SingBoxEvent {
     if (states.isEmpty) {
       throw const FormatException('Unknown native VPN state.');
     }
+    final detailedStatus = status as String?;
     final iface = defaultInterface as String?;
     return VpnStatus(
       state: states.single,
       message: message as String?,
+      status: (detailedStatus != null && detailedStatus.isNotEmpty)
+          ? detailedStatus
+          : null,
       networkPaused: (networkPaused as bool?) ?? false,
+      devicePaused: (devicePaused as bool?) ?? false,
+      reasserting: (reasserting as bool?) ?? false,
       defaultInterface: (iface != null && iface.isNotEmpty) ? iface : null,
     );
   }
@@ -80,8 +95,20 @@ final class VpnStatus extends SingBoxEvent {
   /// A diagnostic message, if provided by the native service.
   final String? message;
 
+  /// Optional finer-grained native engine status (for example `connected`,
+  /// `network_paused`, `paused`, or `reasserting`).
+  final String? status;
+
   /// Whether the native core is paused waiting for a physical network interface.
   final bool networkPaused;
+
+  /// Whether the native core is paused while the device is asleep/idle.
+  final bool devicePaused;
+
+  /// Whether an Apple Network Extension is temporarily reasserting tunnel
+  /// settings (for example during an interface handoff or DNS cache flush)
+  /// while the active VPN session stays connected.
+  final bool reasserting;
 
   /// The active physical default interface name, when reported by the backend.
   final String? defaultInterface;

@@ -41,10 +41,14 @@ repository is `idy/sing-box-flutter`. Native core inputs are pinned in
   Do not report connected until the native core and tunnel have started successfully.
 - `stop`: stops the VPN and releases resources. Returns null.
 - `getStatus`: returns a status event map. Backends may also include truthful
-  `networkPaused` (bool) and `defaultInterface` (non-empty physical interface
-  name) fields when connected. On Apple Network Extension backends, an
-  unresponsive extension while the OS reports connected surfaces an `error`
-  status rather than silently reporting `connected`.
+  `status` (detailed sub-status such as `connected`, `network_paused`, `paused`,
+  or `reasserting`), `networkPaused` (bool), `devicePaused` (bool),
+  `reasserting` (bool), and `defaultInterface` (non-empty physical interface
+  name) fields when connected. On Apple Network Extension backends, `.reasserting`
+  preserves `state: "connected"` (with `status: "reasserting"`, `reasserting: true`)
+  so active session timers and traffic counters do not reset across interface
+  handoffs, and an unresponsive extension while the OS reports connected or
+  reasserting surfaces an `error` status rather than silently reporting `connected`.
 - `getTraffic`: returns `{uploadBytes: int, downloadBytes: int, connectedAt: int}`
   with monotonic byte totals for the active tunnel and Unix epoch milliseconds
   when it connected (all zero when disconnected or unavailable).
@@ -61,10 +65,20 @@ the engine's native interface monitoring rather than a persistent OS VPN service
 
 ## Events
 
-Status: `{type: 'status', state: String, message?: String, networkPaused?: bool, defaultInterface?: String}`.
+Status: `{type: 'status', state: String, message?: String, status?: String, networkPaused?: bool, devicePaused?: bool, reasserting?: bool, defaultInterface?: String}`.
 Allowed states: `disconnected`, `connecting`, `connected`, `disconnecting`, `error`.
 A new subscriber receives the current status. The error message is bounded and must
 not contain complete configs or credentials. The initial status is disconnected.
+
+Background widget sync:
+- Apple Packet Tunnel extensions mirror lifecycle transitions into App Group
+  `UserDefaults(suiteName: appGroup)` (`singbox_vpn_status`,
+  `singbox_connected_at_ms`, `singbox_status_updated_ms`) and trigger
+  `WidgetCenter.shared.reloadAllTimelines()` when `WidgetKit` is available.
+- Android `SingBoxVpnService` mirrors lifecycle transitions into package-private
+  `SharedPreferences("singbox_vpn_runtime_state", MODE_PRIVATE)` (`status`,
+  `connected_at_ms`, `updated_at_ms`) and sends an explicit package-scoped
+  broadcast (`"${packageName}.SINGBOX_VPN_STATE_CHANGED"`).
 
 Log: `{type: 'log', level: String, message: String}`. Backends may emit fixed,
 credential-free lifecycle events (`default_interface_changed`, `sleep`, `wake`,

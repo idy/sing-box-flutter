@@ -136,7 +136,9 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
                             self.finish(result)
                         } catch {
                             self.startRequested = false
-                            try? storage.writeStatus(TunnelStatus("error", message: "The system rejected the VPN start request.", sessionID: configuration.sessionID))
+                            let failureStatus = TunnelStatus("error", message: "The system rejected the VPN start request.", sessionID: configuration.sessionID)
+                            try? storage.writeStatus(failureStatus)
+                            storage.writeWidgetState(failureStatus, connectedAtMs: 0)
                             self.emit(TunnelStatus("error", message: "The system rejected the VPN start request."))
                             self.fail(result, TunnelFailure(code: "start_failed", message: "The system rejected the VPN start request. Check the extension target and VPN permission."))
                         }
@@ -156,8 +158,10 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
                 emit(TunnelStatus("disconnecting"))
             } else {
                 // Clear a previous failed attempt only once the system is already stopped.
-                try? storage.writeStatus(TunnelStatus("disconnected"))
-                emit(TunnelStatus("disconnected"))
+                let stopped = TunnelStatus("disconnected")
+                try? storage.writeStatus(stopped)
+                storage.writeWidgetState(stopped, connectedAtMs: 0)
+                emit(stopped)
             }
             finish(result)
         case "getStatus":
@@ -306,22 +310,34 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
         }
     }
 
+    private static func osConnectionStatus(_ status: NEVPNStatus) -> ApplePathPolicy.OSConnectionStatus? {
+        switch status {
+        case .invalid: return .invalid
+        case .disconnected: return .disconnected
+        case .connecting: return .connecting
+        case .connected: return .connected
+        case .reasserting: return .reasserting
+        case .disconnecting: return .disconnecting
+        @unknown default: return nil
+        }
+    }
+
     private func refreshStatus() {
         if stopRequested { emit(TunnelStatus("disconnecting")); return }
-        let state = manager?.connection.status ?? .disconnected
-        switch state {
-        case .connecting: emit(TunnelStatus("connecting"))
-        case .connected: emit(TunnelStatus("connected"))
-        case .reasserting: emit(TunnelStatus("connecting"))
-        case .disconnecting: emit(TunnelStatus("disconnecting"))
-        case .invalid, .disconnected:
-            if startRequested { emit(TunnelStatus("connecting")); return }
-            if let saved = storage?.readStatus(), saved.state == "error",
-               let currentSessionID = storage?.currentSessionID(), saved.sessionID == currentSessionID {
-                emit(TunnelStatus("error", message: saved.message))
-            } else { emit(TunnelStatus("disconnected")) }
-        @unknown default: emit(TunnelStatus("error", message: "The system returned an unknown VPN status."))
+        let rawState = manager?.connection.status ?? .disconnected
+        guard let osState = Self.osConnectionStatus(rawState) else {
+            emit(TunnelStatus("error", message: "The system returned an unknown VPN status."))
+            return
         }
+        if let mapped = ApplePathPolicy.mappedOSStatus(osState) {
+            emit(mapped)
+            return
+        }
+        if startRequested { emit(TunnelStatus("connecting")); return }
+        if let saved = storage?.readStatus(), saved.state == "error",
+           let currentSessionID = storage?.currentSessionID(), saved.sessionID == currentSessionID {
+            emit(TunnelStatus("error", message: saved.message))
+        } else { emit(TunnelStatus("disconnected")) }
     }
 
     private func queryProviderStatus(result: @escaping FlutterResult) {
@@ -339,8 +355,9 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
             // Do not let a delayed provider reply override a more recent OS disconnect.
             self.refreshStatus()
             let reply = data.flatMap { try? JSONDecoder().decode(TunnelStatus.self, from: $0) }
+            let osState = Self.osConnectionStatus(manager.connection.status)
             if let resolved = ApplePathPolicy.resolveProviderStatus(
-                osIsConnected: manager.connection.status == .connected,
+                osIsConnected: osState.map(ApplePathPolicy.isOSConnected) ?? false,
                 stopRequested: self.stopRequested,
                 reply: reply,
                 failed: failed
@@ -373,7 +390,8 @@ public final class SingBoxFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamH
             completed = true
             if failed {
                 self.refreshStatus()
-                if !self.stopRequested, manager.connection.status == .connected {
+                let osState = Self.osConnectionStatus(manager.connection.status)
+                if !self.stopRequested, osState.map(ApplePathPolicy.isOSConnected) == true {
                     self.fail(result, TunnelFailure(code: "reset_network_failed", message: "The VPN extension did not respond to the network reset request."))
                     return
                 }

@@ -92,6 +92,7 @@ esac
     tunnel.source_files = 'Classes/PacketTunnel/**/*.swift'
     tunnel.dependency 'sing_box_flutter/Shared'
     tunnel.dependency 'sing_box_flutter/Core'
+    tunnel.weak_frameworks = 'WidgetKit'
     tunnel.pod_target_xcconfig = {
       'APPLICATION_EXTENSION_API_ONLY' => 'YES',
       'PODS_XCFRAMEWORKS_BUILD_DIR' => '$(PODS_CONFIGURATION_BUILD_DIR)/SingBoxFlutterPacketTunnelXCFrameworks'

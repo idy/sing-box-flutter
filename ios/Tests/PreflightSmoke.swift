@@ -121,8 +121,33 @@ struct PreflightSmoke {
         precondition(!ApplePathPolicy.shouldAllowDebouncedAction(lastActionTime: 10.0, now: 11.49))
         precondition(ApplePathPolicy.shouldAllowDebouncedAction(lastActionTime: 10.0, now: 11.5))
 
-        // Provider status resolution surfaces dead/unresponsive extensions while connected,
-        // preserves truthful paused/stopped states, and respects OS disconnects.
+        // Apple NE .reasserting occurs during DNS cache flushes on Wi-Fi<->5G handoff and wake.
+        // It must remain mapped to "connected" (never "connecting") so Flutter clients do not
+        // reset connection timers/traffic counters or flash Connecting/Cancel.
+        let mappedReasserting = ApplePathPolicy.mappedOSStatus(.reasserting)
+        precondition(
+            mappedReasserting?.state == "connected"
+                && mappedReasserting?.status == "reasserting"
+                && mappedReasserting?.reasserting == true
+                && mappedReasserting?.event["state"] as? String == "connected"
+                && mappedReasserting?.event["status"] as? String == "reasserting"
+                && mappedReasserting?.event["reasserting"] as? Bool == true
+        )
+        precondition(ApplePathPolicy.mappedOSStatus(.connecting)?.state == "connecting")
+        precondition(ApplePathPolicy.mappedOSStatus(.connected)?.state == "connected")
+        precondition(ApplePathPolicy.mappedOSStatus(.disconnecting)?.state == "disconnecting")
+        precondition(ApplePathPolicy.mappedOSStatus(.disconnected) == nil)
+        precondition(ApplePathPolicy.mappedOSStatus(.invalid) == nil)
+        precondition(ApplePathPolicy.isOSConnected(.connected))
+        precondition(ApplePathPolicy.isOSConnected(.reasserting))
+        precondition(!ApplePathPolicy.isOSConnected(.connecting))
+        precondition(!ApplePathPolicy.isOSConnected(.disconnecting))
+        precondition(!ApplePathPolicy.isOSConnected(.disconnected))
+        precondition(!ApplePathPolicy.isOSConnected(.invalid))
+
+        // Provider status resolution surfaces dead/unresponsive extensions while connected
+        // or reasserting, preserves truthful paused/stopped states (including devicePaused),
+        // and respects OS disconnects.
         let unresponsive = ApplePathPolicy.resolveProviderStatus(osIsConnected: true, stopRequested: false, reply: nil, failed: true)
         precondition(unresponsive?.state == "error" && unresponsive?.message == "The VPN extension is unresponsive.")
         let stoppedInExt = ApplePathPolicy.resolveProviderStatus(
@@ -133,23 +158,52 @@ struct PreflightSmoke {
         )
         precondition(stoppedInExt?.state == "disconnected")
         let pausedInExt = ApplePathPolicy.resolveProviderStatus(
-            osIsConnected: true,
+            osIsConnected: ApplePathPolicy.isOSConnected(.reasserting),
             stopRequested: false,
-            reply: TunnelStatus("connected", status: "network_paused", networkPaused: true, defaultInterface: ""),
+            reply: TunnelStatus("connected", status: "network_paused", networkPaused: true, devicePaused: false, defaultInterface: ""),
             failed: false
         )
-        precondition(pausedInExt?.state == "connected" && pausedInExt?.networkPaused == true && pausedInExt?.status == "network_paused")
+        precondition(pausedInExt?.state == "connected" && pausedInExt?.networkPaused == true && pausedInExt?.devicePaused == false && pausedInExt?.status == "network_paused")
+        let sleepingInExt = ApplePathPolicy.resolveProviderStatus(
+            osIsConnected: ApplePathPolicy.isOSConnected(.reasserting),
+            stopRequested: false,
+            reply: TunnelStatus("connected", status: "paused", networkPaused: false, devicePaused: true, defaultInterface: "en0"),
+            failed: false
+        )
+        precondition(
+            sleepingInExt?.state == "connected"
+                && sleepingInExt?.status == "paused"
+                && sleepingInExt?.devicePaused == true
+                && sleepingInExt?.event["devicePaused"] as? Bool == true
+                && sleepingInExt?.event["status"] as? String == "paused"
+        )
         precondition(ApplePathPolicy.resolveProviderStatus(osIsConnected: false, stopRequested: false, reply: nil, failed: true) == nil)
         precondition(ApplePathPolicy.resolveProviderStatus(osIsConnected: true, stopRequested: true, reply: nil, failed: true) == nil)
 
-        // TunnelStatus sanitizes interface names and encodes truthful health fields.
+        // TunnelStatus sanitizes interface names and encodes truthful health fields including devicePaused.
         let healthy = TunnelStatus("connected", status: "connected", networkPaused: false, devicePaused: false, defaultInterface: "pdp_ip0")
         let encoded = try JSONEncoder().encode(healthy)
         let decoded = try JSONDecoder().decode(TunnelStatus.self, from: encoded)
-        precondition(decoded.state == "connected" && decoded.status == "connected" && decoded.networkPaused == false && decoded.defaultInterface == "pdp_ip0")
-        precondition(healthy.event["defaultInterface"] as? String == "pdp_ip0" && healthy.event["networkPaused"] as? Bool == false)
+        precondition(decoded.state == "connected" && decoded.status == "connected" && decoded.networkPaused == false && decoded.devicePaused == false && decoded.defaultInterface == "pdp_ip0")
+        precondition(healthy.event["defaultInterface"] as? String == "pdp_ip0" && healthy.event["networkPaused"] as? Bool == false && healthy.event["devicePaused"] as? Bool == false)
         let tainted = TunnelStatus("connected", defaultInterface: "en0 secret=1")
         precondition(tainted.defaultInterface == "" && tainted.event["defaultInterface"] == nil)
+
+        // Widget state mapping covers all lifecycle transitions and zeroes connectedAt when inactive.
+        precondition(TunnelWidgetSync.widgetStatus(state: "connecting") == "connecting")
+        precondition(TunnelWidgetSync.effectiveConnectedAtMs(widgetStatus: "connecting", connectedAtMs: 1234) == 0)
+        precondition(TunnelWidgetSync.widgetStatus(state: "connected") == "connected")
+        precondition(TunnelWidgetSync.effectiveConnectedAtMs(widgetStatus: "connected", connectedAtMs: 1_700_000_000_000) == 1_700_000_000_000)
+        precondition(TunnelWidgetSync.widgetStatus(state: "connected", devicePaused: true) == "paused")
+        precondition(TunnelWidgetSync.widgetStatus(state: "connected", networkPaused: true) == "paused")
+        precondition(TunnelWidgetSync.widgetStatus(state: "connected", engineStatus: "paused") == "paused")
+        precondition(TunnelWidgetSync.widgetStatus(state: "connected", engineStatus: "network_paused") == "paused")
+        precondition(TunnelWidgetSync.effectiveConnectedAtMs(widgetStatus: "paused", connectedAtMs: 1_700_000_000_000) == 1_700_000_000_000)
+        precondition(TunnelWidgetSync.widgetStatus(state: "disconnecting") == "disconnecting")
+        precondition(TunnelWidgetSync.effectiveConnectedAtMs(widgetStatus: "disconnecting", connectedAtMs: 1234) == 0)
+        precondition(TunnelWidgetSync.widgetStatus(state: "disconnected") == "disconnected")
+        precondition(TunnelWidgetSync.widgetStatus(state: "error") == "disconnected")
+        precondition(TunnelWidgetSync.effectiveConnectedAtMs(widgetStatus: "disconnected", connectedAtMs: 1234) == 0)
 
         // Lifecycle whitelist rejects arbitrary text.
         precondition(TunnelLifecycleEvent.allowedEvents == ["default_interface_changed", "sleep", "wake", "network_reset", "network_paused"])

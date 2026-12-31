@@ -4,6 +4,9 @@
 import Foundation
 import Libbox
 import NetworkExtension
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
 
 /// Subclass in the host's Packet Tunnel extension and select that subclass as its principal class.
 /// This pod has no Flutter dependency. Only this extension process starts the sing-box service.
@@ -14,6 +17,8 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
     private var commandServer: LibboxCommandServer?
     private var platform: ApplePlatformInterface?
     private var status = TunnelStatus("disconnected")
+    private var connectedAtMs: Int64 = 0
+    private var devicePaused = false
     private var transitioning = false
 
     override open func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
@@ -38,16 +43,26 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
                 if let requestedSession = options?["sessionID"] as? String, requestedSession != saved.sessionID {
                     throw TunnelFailure(code: "stale_configuration", message: "The requested VPN configuration was replaced before startup.")
                 }
+                self.connectedAtMs = 0
+                self.devicePaused = false
                 self.setStatus("connecting")
                 try? storage.resetLifecycleJournal(sessionID: saved.sessionID)
                 try ConfigPreflight.check(saved.config, capabilities: capabilities, requireTUN: true)
                 try NativeCore.setup(storage: storage)
                 try NativeCore.check(saved.config)
-                let platform = ApplePlatformInterface(provider: self) { [weak provider = self] event in
-                    provider?.coreQueue.async {
-                        provider?.recordLifecycleEvent(event)
+                let platform = ApplePlatformInterface(
+                    provider: self,
+                    onLifecycleEvent: { [weak provider = self] event in
+                        provider?.coreQueue.async {
+                            provider?.recordLifecycleEvent(event)
+                        }
+                    },
+                    onNetworkPausedChanged: { [weak provider = self] networkPaused in
+                        provider?.coreQueue.async {
+                            provider?.handleNetworkPausedChanged(networkPaused)
+                        }
                     }
-                }
+                )
                 self.platform = platform
                 var error: NSError?
                 guard let server = LibboxNewCommandServer(platform, platform, &error), error == nil else {
@@ -62,11 +77,20 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
                 guard platform.hasTunnel else {
                     throw TunnelFailure(code: "missing_tun", message: "The configuration must start a TUN inbound in the Network Extension backend.")
                 }
-                self.setStatus("connected")
+                let networkPaused = platform.isNetworkPaused
+                self.setStatus(
+                    "connected",
+                    engineStatus: networkPaused ? "network_paused" : "connected",
+                    networkPaused: networkPaused,
+                    devicePaused: false,
+                    defaultInterface: platform.defaultInterfaceName
+                )
                 self.transitioning = false
                 completionHandler(nil)
             } catch {
                 let failure = error as? TunnelFailure ?? TunnelFailure(code: "core_start_failed", message: "sing-box could not start the tunnel. Check the configuration and extension capabilities.")
+                self.connectedAtMs = 0
+                self.devicePaused = false
                 self.setStatus("error", message: failure.message)
                 self.closeCore()
                 self.setTunnelNetworkSettings(nil) { _ in
@@ -132,6 +156,18 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
     override open func sleep(completionHandler: @escaping () -> Void) {
         coreQueue.async {
             self.commandServer?.pause()
+            self.devicePaused = true
+            if self.status.state == "connected" {
+                let networkPaused = self.platform?.isNetworkPaused ?? false
+                self.setStatus(
+                    "connected",
+                    message: self.status.message,
+                    engineStatus: networkPaused ? "network_paused" : "paused",
+                    networkPaused: networkPaused,
+                    devicePaused: true,
+                    defaultInterface: self.platform?.defaultInterfaceName ?? ""
+                )
+            }
             self.recordLifecycleEvent("sleep")
             completionHandler()
         }
@@ -140,11 +176,26 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
     override open func wake() {
         coreQueue.async {
             guard let commandServer = self.commandServer else { return }
+            // native/mobile/engine.go Wake() already invokes ResetNetwork().
             commandServer.wake()
+            #if !SINGBOX_SELECTABLE_CORE
+            // Legacy upstream libbox does not invoke ResetNetwork inside Wake.
             self.resetNativeNetwork(commandServer)
+            #endif
+            self.devicePaused = false
             self.platform?.renotifyCurrentPath()
+            if self.status.state == "connected" {
+                let networkPaused = self.platform?.isNetworkPaused ?? false
+                self.setStatus(
+                    "connected",
+                    message: self.status.message,
+                    engineStatus: networkPaused ? "network_paused" : "connected",
+                    networkPaused: networkPaused,
+                    devicePaused: false,
+                    defaultInterface: self.platform?.defaultInterfaceName ?? ""
+                )
+            }
             self.recordLifecycleEvent("wake")
-            self.recordLifecycleEvent("network_reset")
         }
     }
 
@@ -175,6 +226,8 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
         commandServer = nil
         platform?.reset()
         platform = nil
+        connectedAtMs = 0
+        devicePaused = false
         reasserting = false
         return failed
     }
@@ -237,7 +290,7 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
         let defaultInterface = coreInterface.isEmpty ? (platform?.defaultInterfaceName ?? "") : coreInterface
         #else
         let networkPaused = platform?.isNetworkPaused ?? false
-        let devicePaused = false
+        let devicePaused = self.devicePaused
         let defaultInterface = platform?.defaultInterfaceName ?? ""
         #endif
         let engineStatus: String
@@ -265,9 +318,73 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
         DarwinLifecycleNotifier.post(name: storage.lifecycleNotificationName)
     }
 
-    private func setStatus(_ state: String, message: String? = nil) {
-        status = TunnelStatus(state, message: message, sessionID: sessionID)
+    private func handleNetworkPausedChanged(_ networkPaused: Bool) {
+        guard status.state == "connected" else { return }
+        let engineStatus: String
+        if networkPaused {
+            engineStatus = "network_paused"
+        } else if devicePaused {
+            engineStatus = "paused"
+        } else {
+            engineStatus = "connected"
+        }
+        setStatus(
+            "connected",
+            message: status.message,
+            engineStatus: engineStatus,
+            networkPaused: networkPaused,
+            devicePaused: devicePaused,
+            defaultInterface: platform?.defaultInterfaceName ?? ""
+        )
+    }
+
+    private func currentConnectedAtMs(fallbackNowMs: Int64) -> Int64 {
+        #if SINGBOX_SELECTABLE_CORE
+        if let commandServer {
+            let nativeMs = commandServer.connectedAtMillis()
+            if nativeMs > 0 {
+                return nativeMs
+            }
+        }
+        #endif
+        return connectedAtMs > 0 ? connectedAtMs : fallbackNowMs
+    }
+
+    private func setStatus(
+        _ state: String,
+        message: String? = nil,
+        engineStatus: String? = nil,
+        networkPaused: Bool? = nil,
+        devicePaused: Bool? = nil,
+        defaultInterface: String? = nil
+    ) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if state == "connected" {
+            connectedAtMs = currentConnectedAtMs(fallbackNowMs: nowMs)
+        } else {
+            connectedAtMs = 0
+            self.devicePaused = false
+        }
+        status = TunnelStatus(
+            state,
+            message: message,
+            sessionID: sessionID,
+            status: engineStatus,
+            networkPaused: networkPaused,
+            devicePaused: devicePaused,
+            defaultInterface: defaultInterface
+        )
         try? storage?.writeStatus(status)
+        storage?.writeWidgetState(status, connectedAtMs: connectedAtMs, nowMs: nowMs)
+        reloadWidgetTimelines()
+    }
+
+    private func reloadWidgetTimelines() {
+        #if canImport(WidgetKit)
+        if #available(iOS 14.0, macOS 11.0, *) {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+        #endif
     }
 
     private func messageError(_ code: String) -> Data? {

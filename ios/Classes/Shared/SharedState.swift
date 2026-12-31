@@ -67,6 +67,28 @@ final class TunnelStorage {
 
     func writeStatus(_ status: TunnelStatus) throws { try write(status, to: statusURL) }
 
+    func writeWidgetState(
+        _ status: TunnelStatus,
+        connectedAtMs: Int64,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        userDefaults: UserDefaults? = nil
+    ) {
+        guard let defaults = userDefaults ?? UserDefaults(suiteName: appGroup) else { return }
+        let widgetStatus = TunnelWidgetSync.widgetStatus(
+            state: status.state,
+            engineStatus: status.status,
+            networkPaused: status.networkPaused ?? false,
+            devicePaused: status.devicePaused ?? false
+        )
+        let effectiveConnectedAtMs = TunnelWidgetSync.effectiveConnectedAtMs(
+            widgetStatus: widgetStatus,
+            connectedAtMs: connectedAtMs
+        )
+        defaults.set(widgetStatus, forKey: TunnelWidgetSync.statusKey)
+        defaults.set(effectiveConnectedAtMs, forKey: TunnelWidgetSync.connectedAtMsKey)
+        defaults.set(nowMs, forKey: TunnelWidgetSync.updatedAtMsKey)
+    }
+
     func readStatus() -> TunnelStatus? {
         guard let data = try? Data(contentsOf: statusURL),
               let value = try? JSONDecoder().decode(TunnelStatus.self, from: data),

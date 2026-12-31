@@ -12,6 +12,7 @@ import NetworkExtension
 final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandServerHandlerProtocol {
     private weak var provider: SingBoxPacketTunnelProvider?
     private let onLifecycleEvent: ((String) -> Void)?
+    private let onNetworkPausedChanged: ((Bool) -> Void)?
     private let clock: () -> TimeInterval
     private let lock = NSLock()
     private let monitorQueue = DispatchQueue(label: "dev.idy.sing_box_flutter.network-monitor")
@@ -31,10 +32,12 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
     init(
         provider: SingBoxPacketTunnelProvider,
         onLifecycleEvent: ((String) -> Void)? = nil,
+        onNetworkPausedChanged: ((Bool) -> Void)? = nil,
         clock: @escaping () -> TimeInterval = { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000.0 }
     ) {
         self.provider = provider
         self.onLifecycleEvent = onLifecycleEvent
+        self.onNetworkPausedChanged = onNetworkPausedChanged
         self.clock = clock
     }
 
@@ -161,14 +164,15 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
     func renotifyCurrentPath() {
         lock.lock()
         let currentMonitor = monitor
-        let cachedPath = currentPath
         lock.unlock()
         guard let currentMonitor else { return }
         monitorQueue.async { [weak self, weak currentMonitor] in
             guard let self, let currentMonitor else { return }
             let livePath = currentMonitor.currentPath
-            let pathToPublish = (livePath.status == .unsatisfied && livePath.availableInterfaces.isEmpty) ? (cachedPath ?? livePath) : livePath
-            self.publish(path: pathToPublish, expectedMonitor: currentMonitor, force: true)
+            // Always publish livePath — including when .unsatisfied with no interfaces —
+            // so libbox accurately observes offline wake (networkPaused = true) instead
+            // of falling back to a stale pre-sleep cachedPath.
+            self.publish(path: livePath, expectedMonitor: currentMonitor, force: true)
         }
     }
 
@@ -226,15 +230,17 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
             if hadPublished && interfaceChanged {
                 onLifecycleEvent?("default_interface_changed")
             }
+            if hadPublished && wasPaused {
+                onNetworkPausedChanged?(false)
+            }
             if shouldFlushDNS {
                 clearDNSCacheDebounced()
             }
         } else {
             listener.updateDefaultInterface("", interfaceIndex: -1, isExpensive: false, isConstrained: false)
-            if !wasPaused || (force && nextPaused) {
-                if !wasPaused {
-                    onLifecycleEvent?("network_paused")
-                }
+            if !wasPaused {
+                onLifecycleEvent?("network_paused")
+                onNetworkPausedChanged?(true)
             }
         }
     }
