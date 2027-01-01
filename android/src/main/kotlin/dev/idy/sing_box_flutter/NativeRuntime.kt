@@ -127,6 +127,7 @@ internal object NativeRuntime {
         } catch (_: Exception) {
             invalidateStart()
             publish("error", "Android could not start the foreground VPN service. Start it while the app is visible.")
+            SingBoxVpnService.persistAndBroadcastRuntimeState(context, "disconnected", 0L)
             throw NativeFailure("start_failed", "Android could not start the foreground VPN service.")
         }
     }
@@ -162,9 +163,15 @@ internal object NativeRuntime {
     fun snapshot(): Map<String, Any> {
         val base = synchronized(lock) { status.toMutableMap() }
         if (base["state"] == "connected") {
-            service?.networkHealth()?.let { (paused, iface) ->
-                base["networkPaused"] = paused
-                if (iface.isNotEmpty()) base["defaultInterface"] = iface
+            service?.networkHealth()?.let { health ->
+                base["networkPaused"] = health.networkPaused
+                base["devicePaused"] = health.devicePaused
+                base["status"] = when {
+                    health.networkPaused -> "network_paused"
+                    health.devicePaused -> "paused"
+                    else -> "connected"
+                }
+                if (health.defaultInterface.isNotEmpty()) base["defaultInterface"] = health.defaultInterface
             }
         }
         return base

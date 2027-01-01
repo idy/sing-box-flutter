@@ -28,6 +28,35 @@ struct SharedStorageSmoke {
             let journal = storage.readLifecycleJournal()
             precondition(journal?.sessionID == saved.sessionID && journal?.lastSeq == 3)
             precondition(journal?.events.map(\.event) == ["sleep", "wake", "network_reset"])
+
+            let suiteName = "dev.idy.sing_box_flutter.smoke.\(UUID().uuidString)"
+            guard let defaults = UserDefaults(suiteName: suiteName) else {
+                fatalError("Could not create isolated UserDefaults suite.")
+            }
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            storage.writeWidgetState(TunnelStatus("connecting"), connectedAtMs: 0, nowMs: 1000, userDefaults: defaults)
+            precondition(defaults.string(forKey: "singbox_vpn_status") == "connecting")
+            precondition((defaults.object(forKey: "singbox_connected_at_ms") as? NSNumber)?.int64Value == 0)
+            precondition((defaults.object(forKey: "singbox_status_updated_ms") as? NSNumber)?.int64Value == 1000)
+
+            storage.writeWidgetState(TunnelStatus("connected", status: "connected", networkPaused: false, devicePaused: false), connectedAtMs: 1_700_000_000_123, nowMs: 2000, userDefaults: defaults)
+            precondition(defaults.string(forKey: "singbox_vpn_status") == "connected")
+            precondition((defaults.object(forKey: "singbox_connected_at_ms") as? NSNumber)?.int64Value == 1_700_000_000_123)
+            precondition((defaults.object(forKey: "singbox_status_updated_ms") as? NSNumber)?.int64Value == 2000)
+
+            storage.writeWidgetState(TunnelStatus("connected", status: "paused", networkPaused: false, devicePaused: true), connectedAtMs: 1_700_000_000_123, nowMs: 3000, userDefaults: defaults)
+            precondition(defaults.string(forKey: "singbox_vpn_status") == "paused")
+            precondition((defaults.object(forKey: "singbox_connected_at_ms") as? NSNumber)?.int64Value == 1_700_000_000_123)
+            precondition((defaults.object(forKey: "singbox_status_updated_ms") as? NSNumber)?.int64Value == 3000)
+
+            storage.writeWidgetState(TunnelStatus("disconnecting"), connectedAtMs: 1_700_000_000_123, nowMs: 4000, userDefaults: defaults)
+            precondition(defaults.string(forKey: "singbox_vpn_status") == "disconnecting")
+            precondition((defaults.object(forKey: "singbox_connected_at_ms") as? NSNumber)?.int64Value == 0)
+
+            storage.writeWidgetState(TunnelStatus("error", message: "boom"), connectedAtMs: 1_700_000_000_123, nowMs: 5000, userDefaults: defaults)
+            precondition(defaults.string(forKey: "singbox_vpn_status") == "disconnected")
+            precondition((defaults.object(forKey: "singbox_connected_at_ms") as? NSNumber)?.int64Value == 0)
+            precondition((defaults.object(forKey: "singbox_status_updated_ms") as? NSNumber)?.int64Value == 5000)
         }
         var emptyLookupCalled = false
         do {

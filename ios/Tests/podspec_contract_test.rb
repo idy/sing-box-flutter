@@ -44,6 +44,7 @@ Dir.mktmpdir('sing box pod contract ') do |directory|
       'sing_box_flutter_privacy' => ['sing_box_flutter/Sources/sing_box_flutter/PrivacyInfo.xcprivacy']
     } && legacy_shared.script_phases.empty?
     raise 'Legacy extension staging removed' unless legacy.subspec_by_name('sing_box_flutter/PacketTunnel').consumer(:ios).pod_target_xcconfig.key?('PODS_XCFRAMEWORKS_BUILD_DIR')
+    raise 'PacketTunnel missing weak WidgetKit link' unless legacy.subspec_by_name('sing_box_flutter/PacketTunnel').consumer(:ios).weak_frameworks.include?('WidgetKit')
   end
   assert_legacy.call
   # A backend-only host must keep the legacy iOS distribution without a receipt.

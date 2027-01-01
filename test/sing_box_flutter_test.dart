@@ -126,27 +126,51 @@ void main() {
       }) as VpnStatus;
       expect(status.state, state);
       expect(status.isConnected, state == VpnConnectionState.connected);
+      expect(status.status, isNull);
       expect(status.networkPaused, isFalse);
+      expect(status.devicePaused, isFalse);
+      expect(status.reasserting, isFalse);
       expect(status.defaultInterface, isNull);
     }
 
     final enriched = VpnStatus.fromMap({
       'type': 'status',
       'state': 'connected',
+      'status': 'network_paused',
       'networkPaused': true,
+      'devicePaused': true,
+      'reasserting': true,
       'defaultInterface': 'pdp_ip0',
     });
     expect(enriched.isConnected, isTrue);
+    expect(enriched.status, 'network_paused');
     expect(enriched.networkPaused, isTrue);
+    expect(enriched.devicePaused, isTrue);
+    expect(enriched.reasserting, isTrue);
     expect(enriched.defaultInterface, 'pdp_ip0');
 
-    final emptyIface = VpnStatus.fromMap({
+    final reasserting = VpnStatus.fromMap({
       'type': 'status',
       'state': 'connected',
+      'status': 'reasserting',
+      'reasserting': true,
+    });
+    expect(reasserting.isConnected, isTrue);
+    expect(reasserting.state, VpnConnectionState.connected);
+    expect(reasserting.status, 'reasserting');
+    expect(reasserting.reasserting, isTrue);
+    expect(reasserting.devicePaused, isFalse);
+
+    final emptyOptional = VpnStatus.fromMap({
+      'type': 'status',
+      'state': 'connected',
+      'status': '',
       'networkPaused': false,
+      'devicePaused': false,
       'defaultInterface': '',
     });
-    expect(emptyIface.defaultInterface, isNull);
+    expect(emptyOptional.status, isNull);
+    expect(emptyOptional.defaultInterface, isNull);
   });
 
   test('sanitized lifecycle log events decode cleanly without breaking status',
@@ -186,6 +210,18 @@ void main() {
     );
     expect(
       () => VpnStatus.fromMap({'state': 'connected', 'networkPaused': 'yes'}),
+      throwsFormatException,
+    );
+    expect(
+      () => VpnStatus.fromMap({'state': 'connected', 'devicePaused': 'yes'}),
+      throwsFormatException,
+    );
+    expect(
+      () => VpnStatus.fromMap({'state': 'connected', 'reasserting': 1}),
+      throwsFormatException,
+    );
+    expect(
+      () => VpnStatus.fromMap({'state': 'connected', 'status': 123}),
       throwsFormatException,
     );
     expect(

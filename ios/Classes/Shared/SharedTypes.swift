@@ -23,6 +23,7 @@ struct TunnelStatus: Codable {
     let status: String?
     let networkPaused: Bool?
     let devicePaused: Bool?
+    let reasserting: Bool?
     let defaultInterface: String?
 
     init(
@@ -32,6 +33,7 @@ struct TunnelStatus: Codable {
         status: String? = nil,
         networkPaused: Bool? = nil,
         devicePaused: Bool? = nil,
+        reasserting: Bool? = nil,
         defaultInterface: String? = nil
     ) {
         self.state = state
@@ -40,6 +42,7 @@ struct TunnelStatus: Codable {
         self.status = status
         self.networkPaused = networkPaused
         self.devicePaused = devicePaused
+        self.reasserting = reasserting
         self.defaultInterface = Self.sanitizeInterfaceName(defaultInterface)
     }
 
@@ -63,10 +66,53 @@ struct TunnelStatus: Codable {
         if let message { value["message"] = message }
         if let status { value["status"] = status }
         if let networkPaused { value["networkPaused"] = networkPaused }
+        if let devicePaused { value["devicePaused"] = devicePaused }
+        if let reasserting { value["reasserting"] = reasserting }
         if let defaultInterface = Self.sanitizeInterfaceName(defaultInterface), !defaultInterface.isEmpty {
             value["defaultInterface"] = defaultInterface
         }
         return value
+    }
+}
+
+/// Lightweight cross-process widget sync contract written into App Group UserDefaults.
+enum TunnelWidgetSync {
+    static let statusKey = "singbox_vpn_status"
+    static let connectedAtMsKey = "singbox_connected_at_ms"
+    static let updatedAtMsKey = "singbox_status_updated_ms"
+
+    static func widgetStatus(
+        state: String,
+        engineStatus: String? = nil,
+        networkPaused: Bool = false,
+        devicePaused: Bool = false
+    ) -> String {
+        switch state {
+        case "connected":
+            if devicePaused || networkPaused || engineStatus == "paused" || engineStatus == "network_paused" {
+                return "paused"
+            }
+            return "connected"
+        case "connecting":
+            return "connecting"
+        case "disconnecting":
+            return "disconnecting"
+        case "paused":
+            return "paused"
+        default:
+            // Terminal states ("disconnected", "error", etc.) map to "disconnected"
+            // so home-screen widgets never remain stuck showing an active tunnel.
+            return "disconnected"
+        }
+    }
+
+    static func effectiveConnectedAtMs(widgetStatus: String, connectedAtMs: Int64) -> Int64 {
+        switch widgetStatus {
+        case "connected", "paused":
+            return max(0, connectedAtMs)
+        default:
+            return 0
+        }
     }
 }
 
@@ -241,6 +287,38 @@ enum ApplePathPolicy {
         now - lastActionTime >= minimumInterval
     }
 
+    enum OSConnectionStatus: Equatable {
+        case invalid
+        case disconnected
+        case connecting
+        case connected
+        case reasserting
+        case disconnecting
+    }
+
+    static func isOSConnected(_ status: OSConnectionStatus) -> Bool {
+        status == .connected || status == .reasserting
+    }
+
+    static func mappedOSStatus(_ status: OSConnectionStatus) -> TunnelStatus? {
+        switch status {
+        case .connecting:
+            return TunnelStatus("connecting")
+        case .connected:
+            return TunnelStatus("connected")
+        case .reasserting:
+            // Apple Network Extension enters .reasserting while re-applying tunnel
+            // network settings (e.g. DNS cache flush on Wi-Fi<->5G handoff or wake).
+            // The tunnel session stays active, so keep state == "connected" to avoid
+            // resetting connection timers/traffic counters or flashing "connecting".
+            return TunnelStatus("connected", status: "reasserting", reasserting: true)
+        case .disconnecting:
+            return TunnelStatus("disconnecting")
+        case .invalid, .disconnected:
+            return nil
+        }
+    }
+
     static func resolveProviderStatus(
         osIsConnected: Bool,
         stopRequested: Bool,
@@ -256,6 +334,7 @@ enum ApplePathPolicy {
                 status: reply.status,
                 networkPaused: reply.networkPaused,
                 devicePaused: reply.devicePaused,
+                reasserting: reply.reasserting,
                 defaultInterface: reply.defaultInterface
             )
         }

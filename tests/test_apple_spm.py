@@ -90,6 +90,7 @@ class AppleSPM(unittest.TestCase):
                 manifest = (package / "Package.swift").read_text()
                 self.assertIn('dependencies: [.product(name: "FlutterFramework", package: "FlutterFramework")]', manifest)
                 self.assertIn('name: "SingBoxFlutterPacketTunnel", dependencies: ["Libbox"]', manifest)
+                self.assertIn('.linkedFramework("WidgetKit")', manifest)
                 before = (package / "Package.swift").stat().st_mtime_ns
                 self.assertEqual(self.prepare(target), package)
                 self.assertEqual((package / "Package.swift").stat().st_mtime_ns, before)
@@ -109,6 +110,7 @@ class AppleSPM(unittest.TestCase):
         self.assertFalse((package / "Sources/SingBoxFlutterPacketTunnel").exists())
         manifest = (package / "Package.swift").read_text()
         self.assertNotIn("NetworkExtension", manifest)
+        self.assertNotIn("WidgetKit", manifest)
         self.assertNotIn("sing-box-flutter-packet-tunnel", manifest)
         self.assertIn('package: "FlutterFramework"), "Libbox"]', manifest)
         self.validate(package)
