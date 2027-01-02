@@ -49,6 +49,7 @@ final class VpnStatus extends SingBoxEvent {
     this.devicePaused = false,
     this.reasserting = false,
     this.defaultInterface,
+    this.networkPath,
   });
 
   /// Decodes a native status response.
@@ -60,13 +61,15 @@ final class VpnStatus extends SingBoxEvent {
     final devicePaused = value['devicePaused'];
     final reasserting = value['reasserting'];
     final defaultInterface = value['defaultInterface'];
+    final networkPath = value['networkPath'];
     if (name is! String ||
         (message != null && message is! String) ||
         (status != null && status is! String) ||
         (networkPaused != null && networkPaused is! bool) ||
         (devicePaused != null && devicePaused is! bool) ||
         (reasserting != null && reasserting is! bool) ||
-        (defaultInterface != null && defaultInterface is! String)) {
+        (defaultInterface != null && defaultInterface is! String) ||
+        (networkPath != null && networkPath is! String)) {
       throw const FormatException('Malformed native VPN status.');
     }
     final states =
@@ -76,6 +79,7 @@ final class VpnStatus extends SingBoxEvent {
     }
     final detailedStatus = status as String?;
     final iface = defaultInterface as String?;
+    final path = networkPath as String?;
     return VpnStatus(
       state: states.single,
       message: message as String?,
@@ -86,6 +90,7 @@ final class VpnStatus extends SingBoxEvent {
       devicePaused: (devicePaused as bool?) ?? false,
       reasserting: (reasserting as bool?) ?? false,
       defaultInterface: (iface != null && iface.isNotEmpty) ? iface : null,
+      networkPath: (path != null && path.isNotEmpty) ? path : null,
     );
   }
 
@@ -112,6 +117,10 @@ final class VpnStatus extends SingBoxEvent {
 
   /// The active physical default interface name, when reported by the backend.
   final String? defaultInterface;
+
+  /// Optional sanitized diagnostic summary of the OS network path (interface
+  /// names/types and capability flags only; never IPs, SSIDs, or credentials).
+  final String? networkPath;
 
   /// Whether the native core and tunnel are connected.
   bool get isConnected => state == VpnConnectionState.connected;

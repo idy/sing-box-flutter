@@ -49,6 +49,7 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
         val networkPaused: Boolean,
         val devicePaused: Boolean,
         val defaultInterface: String,
+        val networkPath: String = "",
     )
 
     // Test-only seams for Robolectric lifecycle verification without loading JNI.
@@ -221,7 +222,7 @@ class SingBoxVpnService : VpnService(), CommandServerHandler {
         val devicePaused = invokeBoolean(server, isDevicePausedMethod)
         val coreInterface = invokeString(server, defaultInterfaceNameMethod)
         val iface = coreInterface.ifEmpty { monitor.currentInterfaceName }
-        return NetworkHealth(paused, devicePaused, iface)
+        return NetworkHealth(paused, devicePaused, iface, monitor.currentNetworkPath)
     }
 
     internal fun getTraffic(): Map<String, Long> {

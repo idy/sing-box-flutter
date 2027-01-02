@@ -172,6 +172,7 @@ internal object NativeRuntime {
                     else -> "connected"
                 }
                 if (health.defaultInterface.isNotEmpty()) base["defaultInterface"] = health.defaultInterface
+                if (health.networkPath.isNotEmpty()) base["networkPath"] = health.networkPath
             }
         }
         return base

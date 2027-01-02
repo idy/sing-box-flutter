@@ -43,8 +43,10 @@ repository is `idy/sing-box-flutter`. Native core inputs are pinned in
 - `getStatus`: returns a status event map. Backends may also include truthful
   `status` (detailed sub-status such as `connected`, `network_paused`, `paused`,
   or `reasserting`), `networkPaused` (bool), `devicePaused` (bool),
-  `reasserting` (bool), and `defaultInterface` (non-empty physical interface
-  name) fields when connected. On Apple Network Extension backends, `.reasserting`
+  `reasserting` (bool), `defaultInterface` (non-empty physical interface
+  name), and `networkPath` (sanitized OS path summary containing only status,
+  interface names/types, and boolean capability flags; never IPs, SSIDs, or
+  credentials) fields when connected. On Apple Network Extension backends, `.reasserting`
   preserves `state: "connected"` (with `status: "reasserting"`, `reasserting: true`)
   so active session timers and traffic counters do not reset across interface
   handoffs, and an unresponsive extension while the OS reports connected or
@@ -65,7 +67,7 @@ the engine's native interface monitoring rather than a persistent OS VPN service
 
 ## Events
 
-Status: `{type: 'status', state: String, message?: String, status?: String, networkPaused?: bool, devicePaused?: bool, reasserting?: bool, defaultInterface?: String}`.
+Status: `{type: 'status', state: String, message?: String, status?: String, networkPaused?: bool, devicePaused?: bool, reasserting?: bool, defaultInterface?: String, networkPath?: String}`.
 Allowed states: `disconnected`, `connecting`, `connected`, `disconnecting`, `error`.
 A new subscriber receives the current status. The error message is bounded and must
 not contain complete configs or credentials. The initial status is disconnected.
