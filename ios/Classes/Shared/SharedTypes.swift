@@ -25,6 +25,7 @@ struct TunnelStatus: Codable {
     let devicePaused: Bool?
     let reasserting: Bool?
     let defaultInterface: String?
+    let networkPath: String?
 
     init(
         _ state: String,
@@ -34,7 +35,8 @@ struct TunnelStatus: Codable {
         networkPaused: Bool? = nil,
         devicePaused: Bool? = nil,
         reasserting: Bool? = nil,
-        defaultInterface: String? = nil
+        defaultInterface: String? = nil,
+        networkPath: String? = nil
     ) {
         self.state = state
         self.message = message.map { String($0.prefix(240)) }
@@ -44,6 +46,7 @@ struct TunnelStatus: Codable {
         self.devicePaused = devicePaused
         self.reasserting = reasserting
         self.defaultInterface = Self.sanitizeInterfaceName(defaultInterface)
+        self.networkPath = Self.sanitizeNetworkPath(networkPath)
     }
 
     static func sanitizeInterfaceName(_ raw: String?) -> String? {
@@ -61,6 +64,27 @@ struct TunnelStatus: Codable {
         return raw
     }
 
+    /// Strict allowlist for sanitized NWPath diagnostic summaries (status,
+    /// interface names/indices/types, and boolean flags only — never IPs,
+    /// SSIDs, gateways, or credentials).
+    static func sanitizeNetworkPath(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        guard raw.count <= 160 else { return nil }
+        for scalar in raw.unicodeScalars {
+            let value = scalar.value
+            let allowed = value == 0x20 // space
+                || (value >= 0x30 && value <= 0x39) // 0-9
+                || (value >= 0x41 && value <= 0x5A) // A-Z
+                || (value >= 0x61 && value <= 0x7A) // a-z
+                || value == 0x5F || value == 0x2D || value == 0x2E || value == 0x2C // _ - . ,
+                || value == 0x3A || value == 0x23 || value == 0x3D // : # =
+                || value == 0x28 || value == 0x29 || value == 0x5B || value == 0x5D // ( ) [ ]
+                || value == 0x2F // /
+            if !allowed { return nil }
+        }
+        return raw
+    }
+
     var event: [String: Any] {
         var value: [String: Any] = ["type": "status", "state": state]
         if let message { value["message"] = message }
@@ -70,6 +94,9 @@ struct TunnelStatus: Codable {
         if let reasserting { value["reasserting"] = reasserting }
         if let defaultInterface = Self.sanitizeInterfaceName(defaultInterface), !defaultInterface.isEmpty {
             value["defaultInterface"] = defaultInterface
+        }
+        if let networkPath = Self.sanitizeNetworkPath(networkPath) {
+            value["networkPath"] = networkPath
         }
         return value
     }
@@ -236,6 +263,19 @@ enum ApplePathPolicy {
         let index: Int32
     }
 
+    enum PathDecision: Equatable {
+        /// A concrete physical uplink interface was selected (either directly
+        /// from NWPath.availableInterfaces or from a live physical fallback
+        /// when NWPath reported only the VPN's own virtual tunnel).
+        case physical(PathInterface)
+        /// NWPath is usable (.satisfied / .requiresConnection) and lists only
+        /// virtual tunnel interfaces (utun* / ownInterfaces); preserve the
+        /// existing physical uplink instead of falsely triggering network_paused.
+        case preserve(PathInterface)
+        /// The path is .unsatisfied or no usable physical uplink exists.
+        case offline
+    }
+
     static let defaultDNSCacheDebounceInterval: TimeInterval = 1.5
 
     static func isUsable(_ status: PathStatus) -> Bool {
@@ -265,6 +305,63 @@ enum ApplePathPolicy {
             availableInterfaces: availableInterfaces,
             ownInterfaces: ownInterfaces
         ).first
+    }
+
+    /// Resolves how a new NWPath update should affect the active physical uplink.
+    ///
+    /// On iOS/macOS, once a Packet Tunnel installs default routes onto its `utun*`
+    /// interface (especially on IPv4-only Wi-Fi or dual-stack Global mode),
+    /// `NWPathMonitor` may report `status == .satisfied` with `availableInterfaces`
+    /// containing ONLY the virtual `utun*` interface. Treating that as offline
+    /// permanently deadlocks sing-box in `network_paused`.
+    ///
+    /// When `status` is usable and `availableInterfaces` contains only virtual
+    /// tunnel interfaces, this policy inspects live physical fallback interfaces
+    /// (from `getifaddrs`) and the previously active physical interface:
+    /// - Preserves `previousPhysicalInterface` with zero churn when it is still up.
+    /// - Switches cleanly to a live physical fallback on Wi-Fi <-> Cellular handoff
+    ///   or when recovering from an offline pause.
+    /// - Keeps `previousPhysicalInterface` across transient enumeration gaps.
+    /// Real `.unsatisfied` paths (e.g., Airplane Mode) always resolve to `.offline`.
+    static func resolvePathDecision(
+        status: PathStatus,
+        availableInterfaces: [PathInterface],
+        ownInterfaces: Set<String>,
+        fallbackPhysicalInterfaces: [PathInterface] = [],
+        previousPhysicalInterface: PathInterface? = nil
+    ) -> PathDecision {
+        guard isUsable(status) else { return .offline }
+        if let direct = filterPhysicalInterfaces(
+            status: status,
+            availableInterfaces: availableInterfaces,
+            ownInterfaces: ownInterfaces
+        ).first {
+            return .physical(direct)
+        }
+        let hasVirtualInterface = availableInterfaces.contains {
+            isVirtualTunnelInterface($0.name, ownInterfaces: ownInterfaces)
+        }
+        guard hasVirtualInterface else { return .offline }
+
+        let safeFallbacks = fallbackPhysicalInterfaces.filter {
+            !$0.name.isEmpty && $0.index > 0 && !isVirtualTunnelInterface($0.name, ownInterfaces: ownInterfaces)
+        }
+        if let prev = previousPhysicalInterface,
+           !prev.name.isEmpty,
+           prev.index > 0,
+           !isVirtualTunnelInterface(prev.name, ownInterfaces: ownInterfaces) {
+            if let matching = safeFallbacks.first(where: { $0.name == prev.name }) {
+                return .preserve(matching)
+            }
+            if let replacement = safeFallbacks.first {
+                return .physical(replacement)
+            }
+            return .preserve(prev)
+        }
+        if let firstFallback = safeFallbacks.first {
+            return .physical(firstFallback)
+        }
+        return .offline
     }
 
     static func shouldClearDNSCache(
@@ -335,7 +432,8 @@ enum ApplePathPolicy {
                 networkPaused: reply.networkPaused,
                 devicePaused: reply.devicePaused,
                 reasserting: reply.reasserting,
-                defaultInterface: reply.defaultInterface
+                defaultInterface: reply.defaultInterface,
+                networkPath: reply.networkPath
             )
         }
         return TunnelStatus("error", message: "The VPN extension is unresponsive.")

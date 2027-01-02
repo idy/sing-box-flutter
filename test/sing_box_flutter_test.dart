@@ -131,6 +131,7 @@ void main() {
       expect(status.devicePaused, isFalse);
       expect(status.reasserting, isFalse);
       expect(status.defaultInterface, isNull);
+      expect(status.networkPath, isNull);
     }
 
     final enriched = VpnStatus.fromMap({
@@ -141,6 +142,8 @@ void main() {
       'devicePaused': true,
       'reasserting': true,
       'defaultInterface': 'pdp_ip0',
+      'networkPath':
+          'satisfied utun4#15(other) ipv4=true ipv6=false [preserve=pdp_ip0#7]',
     });
     expect(enriched.isConnected, isTrue);
     expect(enriched.status, 'network_paused');
@@ -148,6 +151,10 @@ void main() {
     expect(enriched.devicePaused, isTrue);
     expect(enriched.reasserting, isTrue);
     expect(enriched.defaultInterface, 'pdp_ip0');
+    expect(
+      enriched.networkPath,
+      'satisfied utun4#15(other) ipv4=true ipv6=false [preserve=pdp_ip0#7]',
+    );
 
     final reasserting = VpnStatus.fromMap({
       'type': 'status',
@@ -168,9 +175,11 @@ void main() {
       'networkPaused': false,
       'devicePaused': false,
       'defaultInterface': '',
+      'networkPath': '',
     });
     expect(emptyOptional.status, isNull);
     expect(emptyOptional.defaultInterface, isNull);
+    expect(emptyOptional.networkPath, isNull);
   });
 
   test('sanitized lifecycle log events decode cleanly without breaking status',
@@ -226,6 +235,10 @@ void main() {
     );
     expect(
       () => VpnStatus.fromMap({'state': 'connected', 'defaultInterface': 42}),
+      throwsFormatException,
+    );
+    expect(
+      () => VpnStatus.fromMap({'state': 'connected', 'networkPath': 42}),
       throwsFormatException,
     );
   });

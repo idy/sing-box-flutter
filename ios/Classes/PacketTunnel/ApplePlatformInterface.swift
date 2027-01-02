@@ -25,6 +25,7 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
     private var currentDefaultInterfaceName = ""
     private var currentDefaultInterfaceIndex: Int32 = -1
     private var lastNonEmptyInterfaceName = ""
+    private var currentNetworkPathSummary = ""
     private var networkPaused = false
     private var hasPublishedPath = false
     private var lastDNSCacheClearTime: TimeInterval = -.infinity
@@ -56,6 +57,11 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
         return networkPaused
     }
 
+    var networkPathSummary: String {
+        lock.lock(); defer { lock.unlock() }
+        return currentNetworkPathSummary
+    }
+
     func openTun(_ options: LibboxTunOptionsProtocol?, ret0_: UnsafeMutablePointer<Int32>?) throws {
         guard let options, let ret0_, let provider else { throw TunnelFailure.invalidArguments }
         guard !hasTunnel else { throw TunnelFailure(code: "multiple_tun", message: "Only one TUN inbound is supported by the Network Extension backend.") }
@@ -68,23 +74,47 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
         let addresses4 = prefixes(options.getInet4Address())
         if !addresses4.isEmpty {
             let ipv4 = NEIPv4Settings(addresses: addresses4.map { $0.address() }, subnetMasks: addresses4.map { $0.mask() })
-            // libbox builds these ranges from route_address, auto_route and exclusions.
-            ipv4.includedRoutes = prefixes(options.getInet4RouteRange()).map {
-                NEIPv4Route(destinationAddress: $0.address(), subnetMask: $0.mask())
-            }
-            ipv4.excludedRoutes = prefixes(options.getInet4RouteExcludeAddress()).map {
-                NEIPv4Route(destinationAddress: $0.address(), subnetMask: $0.mask())
+            if options.getAutoRoute() {
+                // Match SagerNet/sing-box-for-apple: Apple NE natively supports
+                // excludedRoutes, so use explicit route_address or NEIPv4Route.default()
+                // plus excludedRoutes rather than expanding hundreds of CIDR complements.
+                let explicit4 = prefixes(options.getInet4RouteAddress())
+                if explicit4.isEmpty {
+                    ipv4.includedRoutes = [NEIPv4Route.default()]
+                } else {
+                    ipv4.includedRoutes = explicit4.map {
+                        NEIPv4Route(destinationAddress: $0.address(), subnetMask: $0.mask())
+                    }
+                }
+                ipv4.excludedRoutes = prefixes(options.getInet4RouteExcludeAddress()).map {
+                    NEIPv4Route(destinationAddress: $0.address(), subnetMask: $0.mask())
+                }
+            } else {
+                ipv4.includedRoutes = prefixes(options.getInet4RouteRange()).map {
+                    NEIPv4Route(destinationAddress: $0.address(), subnetMask: $0.mask())
+                }
             }
             settings.ipv4Settings = ipv4
         }
         let addresses6 = prefixes(options.getInet6Address())
         if !addresses6.isEmpty {
             let ipv6 = NEIPv6Settings(addresses: addresses6.map { $0.address() }, networkPrefixLengths: addresses6.map { NSNumber(value: $0.prefix()) })
-            ipv6.includedRoutes = prefixes(options.getInet6RouteRange()).map {
-                NEIPv6Route(destinationAddress: $0.address(), networkPrefixLength: NSNumber(value: $0.prefix()))
-            }
-            ipv6.excludedRoutes = prefixes(options.getInet6RouteExcludeAddress()).map {
-                NEIPv6Route(destinationAddress: $0.address(), networkPrefixLength: NSNumber(value: $0.prefix()))
+            if options.getAutoRoute() {
+                let explicit6 = prefixes(options.getInet6RouteAddress())
+                if explicit6.isEmpty {
+                    ipv6.includedRoutes = [NEIPv6Route.default()]
+                } else {
+                    ipv6.includedRoutes = explicit6.map {
+                        NEIPv6Route(destinationAddress: $0.address(), networkPrefixLength: NSNumber(value: $0.prefix()))
+                    }
+                }
+                ipv6.excludedRoutes = prefixes(options.getInet6RouteExcludeAddress()).map {
+                    NEIPv6Route(destinationAddress: $0.address(), networkPrefixLength: NSNumber(value: $0.prefix()))
+                }
+            } else {
+                ipv6.includedRoutes = prefixes(options.getInet6RouteRange()).map {
+                    NEIPv6Route(destinationAddress: $0.address(), networkPrefixLength: NSNumber(value: $0.prefix()))
+                }
             }
             settings.ipv6Settings = ipv6
         }
@@ -183,26 +213,72 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
         }
 
         lock.lock()
+        guard self.monitor === expectedMonitor else {
+            lock.unlock()
+            return
+        }
+        let ownedSnapshot = self.ownInterfaces
+        lock.unlock()
+
+        let directPhysical = ApplePathPolicy.filterPhysicalInterfaces(
+            status: policyStatus,
+            availableInterfaces: candidates,
+            ownInterfaces: ownedSnapshot
+        )
+        let needsFallback = directPhysical.isEmpty
+            && ApplePathPolicy.isUsable(policyStatus)
+            && candidates.contains { ApplePathPolicy.isVirtualTunnelInterface($0.name, ownInterfaces: ownedSnapshot) }
+        let fallbackInterfaces = needsFallback
+            ? Self.discoverPhysicalInterfaces(excluding: ownedSnapshot)
+            : []
+
+        lock.lock()
         guard self.monitor === expectedMonitor, let listener = self.listener else {
             lock.unlock()
             return
         }
         self.currentPath = path
         let owned = self.ownInterfaces
-        let selected = ApplePathPolicy.selectPhysicalInterface(
-            status: policyStatus,
-            availableInterfaces: candidates,
-            ownInterfaces: owned
-        )
         let previousInterface = self.currentDefaultInterfaceName
         let previousIndex = self.currentDefaultInterfaceIndex
         let previousNonEmpty = self.lastNonEmptyInterfaceName
         let wasPaused = self.networkPaused
         let hadPublished = self.hasPublishedPath
 
-        let nextInterface = selected?.name ?? ""
-        let nextIndex = selected?.index ?? -1
-        let nextPaused = selected == nil
+        let previousPhysical: ApplePathPolicy.PathInterface? = (!wasPaused && !previousInterface.isEmpty && previousIndex > 0)
+            ? ApplePathPolicy.PathInterface(name: previousInterface, index: previousIndex)
+            : nil
+        let decision = ApplePathPolicy.resolvePathDecision(
+            status: policyStatus,
+            availableInterfaces: candidates,
+            ownInterfaces: owned,
+            fallbackPhysicalInterfaces: fallbackInterfaces,
+            previousPhysicalInterface: previousPhysical
+        )
+
+        let pathNote: String?
+        let nextInterface: String
+        let nextIndex: Int32
+        let nextPaused: Bool
+        switch decision {
+        case .physical(let selected):
+            nextInterface = selected.name
+            nextIndex = selected.index
+            nextPaused = false
+            pathNote = directPhysical.isEmpty ? "fallback=\(selected.name)#\(selected.index)" : nil
+        case .preserve(let preserved):
+            nextInterface = preserved.name
+            nextIndex = preserved.index
+            nextPaused = false
+            pathNote = "preserve=\(preserved.name)#\(preserved.index)"
+        case .offline:
+            nextInterface = ""
+            nextIndex = -1
+            nextPaused = true
+            pathNote = nil
+        }
+
+        let pathSummary = self.describe(path, note: pathNote)
         let interfaceChanged = nextInterface != previousInterface || nextIndex != previousIndex
         let shouldFlushDNS = ApplePathPolicy.shouldClearDNSCache(
             previousNonEmptyInterface: previousNonEmpty,
@@ -215,12 +291,14 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
         if !nextInterface.isEmpty {
             self.lastNonEmptyInterfaceName = nextInterface
         }
+        self.currentNetworkPathSummary = pathSummary
         self.networkPaused = nextPaused
         self.hasPublishedPath = true
         lock.unlock()
 
-        listener.updateNetworkPath(self.describe(path))
-        if let selected {
+        listener.updateNetworkPath(pathSummary)
+        switch decision {
+        case .physical(let selected):
             listener.updateDefaultInterface(
                 selected.name,
                 interfaceIndex: selected.index,
@@ -236,7 +314,19 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
             if shouldFlushDNS {
                 clearDNSCacheDebounced()
             }
-        } else {
+        case .preserve(let preserved):
+            // Preserve the current physical uplink without triggering a false
+            // network_paused deadlock or unnecessary DNS cache flush. Re-notify
+            // libbox when explicitly forced (e.g. wake).
+            if force {
+                listener.updateDefaultInterface(
+                    preserved.name,
+                    interfaceIndex: preserved.index,
+                    isExpensive: path.isExpensive,
+                    isConstrained: path.isConstrained
+                )
+            }
+        case .offline:
             listener.updateDefaultInterface("", interfaceIndex: -1, isExpensive: false, isConstrained: false)
             if !wasPaused {
                 onLifecycleEvent?("network_paused")
@@ -254,6 +344,7 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
         currentDefaultInterfaceName = ""
         currentDefaultInterfaceIndex = -1
         lastNonEmptyInterfaceName = ""
+        currentNetworkPathSummary = ""
         networkPaused = false
         hasPublishedPath = false
         lock.unlock()
@@ -294,28 +385,130 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
         let physicalInterfaces = path.availableInterfaces.filter {
             !ApplePathPolicy.isVirtualTunnelInterface($0.name, ownInterfaces: owned)
         }
-        let interfaces = physicalInterfaces.map { interface -> LibboxNetworkInterface in
-            let value = LibboxNetworkInterface()
-            value.name = interface.name
-            value.index = Int32(interface.index)
-            value.mtu = mtus[interface.name] ?? 1500
-            value.flags = Int32(bitPattern: flags[interface.name] ?? 0)
-            value.addresses = StringIterator(addresses[interface.name] ?? [])
-            value.dnsServer = StringIterator([])
-            value.gateway = StringIterator([])
-            value.metered = path.isExpensive && path.usesInterfaceType(interface.type)
-            switch interface.type {
-            case .wifi: value.type = LibboxInterfaceTypeWIFI
-            case .cellular: value.type = LibboxInterfaceTypeCellular
-            case .wiredEthernet: value.type = LibboxInterfaceTypeEthernet
-            default: value.type = LibboxInterfaceTypeOther
+        let interfaces: [LibboxNetworkInterface]
+        if !physicalInterfaces.isEmpty {
+            interfaces = physicalInterfaces.map { interface -> LibboxNetworkInterface in
+                let value = LibboxNetworkInterface()
+                value.name = interface.name
+                value.index = Int32(interface.index)
+                value.mtu = mtus[interface.name] ?? 1500
+                value.flags = Int32(bitPattern: flags[interface.name] ?? 0)
+                value.addresses = StringIterator(addresses[interface.name] ?? [])
+                value.dnsServer = StringIterator([])
+                value.gateway = StringIterator([])
+                value.metered = path.isExpensive && path.usesInterfaceType(interface.type)
+                switch interface.type {
+                case .wifi: value.type = LibboxInterfaceTypeWIFI
+                case .cellular: value.type = LibboxInterfaceTypeCellular
+                case .wiredEthernet: value.type = LibboxInterfaceTypeEthernet
+                default: value.type = LibboxInterfaceTypeOther
+                }
+                return value
             }
-            return value
+        } else {
+            // When NWPathMonitor reports only our own utun* interface while the
+            // path is still satisfied, synthesize physical uplinks from the
+            // getifaddrs snapshot so libbox's InterfaceFinder keeps resolving them.
+            let fallbackPhysical = Self.extractPhysicalInterfaces(
+                addresses: addresses,
+                flags: flags,
+                excluding: owned
+            )
+            interfaces = fallbackPhysical.map { candidate -> LibboxNetworkInterface in
+                let value = LibboxNetworkInterface()
+                value.name = candidate.name
+                value.index = candidate.index
+                value.mtu = mtus[candidate.name] ?? 1500
+                value.flags = Int32(bitPattern: flags[candidate.name] ?? 0)
+                value.addresses = StringIterator(addresses[candidate.name] ?? [])
+                value.dnsServer = StringIterator([])
+                value.gateway = StringIterator([])
+                value.metered = path.isExpensive || candidate.name.hasPrefix("pdp_ip")
+                if candidate.name.hasPrefix("pdp_ip") {
+                    value.type = LibboxInterfaceTypeCellular
+                } else if candidate.name.hasPrefix("en") {
+                    value.type = LibboxInterfaceTypeWIFI
+                } else {
+                    value.type = LibboxInterfaceTypeOther
+                }
+                return value
+            }
         }
         return NetworkInterfaceIterator(interfaces)
     }
 
+    private static func discoverPhysicalInterfaces(excluding owned: Set<String>) -> [ApplePathPolicy.PathInterface] {
+        var addressList: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addressList) == 0 else { return [] }
+        defer { freeifaddrs(addressList) }
+        var addresses: [String: [String]] = [:]
+        var flags: [String: UInt32] = [:]
+        var cursor = addressList
+        while let entry = cursor?.pointee {
+            let name = String(cString: entry.ifa_name)
+            flags[name] = entry.ifa_flags
+            if let address = entry.ifa_addr, let mask = entry.ifa_netmask,
+               let prefix = staticInterfaceAddress(address, mask: mask) {
+                addresses[name, default: []].append(prefix)
+            }
+            cursor = entry.ifa_next
+        }
+        return extractPhysicalInterfaces(addresses: addresses, flags: flags, excluding: owned)
+    }
+
+    private static func extractPhysicalInterfaces(
+        addresses: [String: [String]],
+        flags: [String: UInt32],
+        excluding owned: Set<String>
+    ) -> [ApplePathPolicy.PathInterface] {
+        let upAndRunning = UInt32(IFF_UP | IFF_RUNNING)
+        let loopbackFlag = UInt32(IFF_LOOPBACK)
+        let ignoredPrefixes = ["lo", "awdl", "llw", "anpi", "ap", "bridge", "ipsec", "gif", "stf", "XHC", "pktap", "feth", "vmenet"]
+
+        var results: [ApplePathPolicy.PathInterface] = []
+        for (name, ifaceFlags) in flags {
+            guard (ifaceFlags & upAndRunning) == upAndRunning,
+                  (ifaceFlags & loopbackFlag) == 0,
+                  !ApplePathPolicy.isVirtualTunnelInterface(name, ownInterfaces: owned),
+                  !ignoredPrefixes.contains(where: { name.hasPrefix($0) }) else {
+                continue
+            }
+            guard let ifaceAddrs = addresses[name], ifaceAddrs.contains(where: isRoutablePrefix) else {
+                continue
+            }
+            let idx = Int32(if_nametoindex(name))
+            guard idx > 0 else { continue }
+            results.append(ApplePathPolicy.PathInterface(name: name, index: idx))
+        }
+        return results.sorted { lhs, rhs in
+            let lr = interfacePriority(lhs.name)
+            let rr = interfacePriority(rhs.name)
+            if lr != rr { return lr < rr }
+            return lhs.name < rhs.name
+        }
+    }
+
+    private static func interfacePriority(_ name: String) -> Int {
+        if name.hasPrefix("en") { return 0 }
+        if name.hasPrefix("pdp_ip") { return 1 }
+        return 2
+    }
+
+    private static func isRoutablePrefix(_ prefix: String) -> Bool {
+        let addr = prefix.split(separator: "/").first.map(String.init) ?? prefix
+        if addr.isEmpty { return false }
+        if addr.contains(":") {
+            let lower = addr.lowercased()
+            return lower != "::" && lower != "::1" && !lower.hasPrefix("fe80:") && !lower.hasPrefix("ff")
+        }
+        return !addr.hasPrefix("127.") && !addr.hasPrefix("169.254.") && !addr.hasPrefix("0.")
+    }
+
     private func interfaceAddress(_ address: UnsafeMutablePointer<sockaddr>, mask: UnsafeMutablePointer<sockaddr>) -> String? {
+        Self.staticInterfaceAddress(address, mask: mask)
+    }
+
+    private static func staticInterfaceAddress(_ address: UnsafeMutablePointer<sockaddr>, mask: UnsafeMutablePointer<sockaddr>) -> String? {
         let family = Int32(address.pointee.sa_family)
         guard family == AF_INET || family == AF_INET6 else { return nil }
         var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
@@ -343,7 +536,18 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
         }
     }
 
-    private func describe(_ path: Network.NWPath) -> String {
+    private static func shortInterfaceType(_ type: NWInterface.InterfaceType) -> String {
+        switch type {
+        case .wifi: return "wifi"
+        case .cellular: return "cell"
+        case .wiredEthernet: return "eth"
+        case .loopback: return "lo"
+        case .other: return "other"
+        @unknown default: return "unk"
+        }
+    }
+
+    private func describe(_ path: Network.NWPath, note: String? = nil) -> String {
         let state: String
         switch path.status {
         case .satisfied: state = "satisfied"
@@ -351,8 +555,14 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
         case .unsatisfied: state = "unsatisfied"
         @unknown default: state = "unavailable"
         }
-        return state + " " + path.availableInterfaces.map { "\($0.name)#\($0.index)" }.joined(separator: ",")
-            + " expensive=\(path.isExpensive) constrained=\(path.isConstrained)"
+        let ifaces = path.availableInterfaces.isEmpty
+            ? "none"
+            : path.availableInterfaces.map { "\($0.name)#\($0.index)(\(Self.shortInterfaceType($0.type)))" }.joined(separator: ",")
+        var summary = "\(state) \(ifaces) ipv4=\(path.supportsIPv4) ipv6=\(path.supportsIPv6) exp=\(path.isExpensive) con=\(path.isConstrained)"
+        if let note, !note.isEmpty {
+            summary += " [\(note)]"
+        }
+        return summary
     }
 
     func clearDNSCache() {
@@ -401,10 +611,16 @@ final class ApplePlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, L
         }
     }
 
-    func reset() {
-        resetMonitor()
+    func prepareForShutdown() {
         lock.lock()
         networkSettings = nil
+        lock.unlock()
+    }
+
+    func reset() {
+        prepareForShutdown()
+        resetMonitor()
+        lock.lock()
         ownInterfaces.removeAll()
         lastDNSCacheClearTime = -.infinity
         lock.unlock()

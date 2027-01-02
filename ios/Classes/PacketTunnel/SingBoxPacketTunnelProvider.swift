@@ -83,7 +83,8 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
                     engineStatus: networkPaused ? "network_paused" : "connected",
                     networkPaused: networkPaused,
                     devicePaused: false,
-                    defaultInterface: platform.defaultInterfaceName
+                    defaultInterface: platform.defaultInterfaceName,
+                    networkPath: platform.networkPathSummary
                 )
                 self.transitioning = false
                 completionHandler(nil)
@@ -165,7 +166,8 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
                     engineStatus: networkPaused ? "network_paused" : "paused",
                     networkPaused: networkPaused,
                     devicePaused: true,
-                    defaultInterface: self.platform?.defaultInterfaceName ?? ""
+                    defaultInterface: self.platform?.defaultInterfaceName ?? "",
+                    networkPath: self.platform?.networkPathSummary
                 )
             }
             self.recordLifecycleEvent("sleep")
@@ -192,7 +194,8 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
                     engineStatus: networkPaused ? "network_paused" : "connected",
                     networkPaused: networkPaused,
                     devicePaused: false,
-                    defaultInterface: self.platform?.defaultInterfaceName ?? ""
+                    defaultInterface: self.platform?.defaultInterfaceName ?? "",
+                    networkPath: self.platform?.networkPathSummary
                 )
             }
             self.recordLifecycleEvent("wake")
@@ -210,6 +213,9 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
 
     func failFromPlatform() {
         coreQueue.async {
+            // Never overwrite a user-initiated stop/disconnect transition with a
+            // spurious settings-restore error from an overlapping DNS cache flush.
+            guard self.status.state == "connected", !self.transitioning else { return }
             let failure = TunnelFailure(code: "network_settings_failed", message: "The system could not restore the tunnel's network settings.")
             self.setStatus("error", message: failure.message)
             self.closeCore()
@@ -219,6 +225,7 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
 
     @discardableResult private func closeCore() -> Bool {
         var failed = false
+        platform?.prepareForShutdown()
         if let commandServer {
             do { try commandServer.closeService() } catch { failed = true }
             commandServer.close()
@@ -269,7 +276,8 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
                 status: status.state,
                 networkPaused: false,
                 devicePaused: false,
-                defaultInterface: platform?.defaultInterfaceName ?? ""
+                defaultInterface: platform?.defaultInterfaceName ?? "",
+                networkPath: platform?.networkPathSummary
             )
         }
         guard let commandServer else {
@@ -308,7 +316,8 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
             status: engineStatus,
             networkPaused: networkPaused,
             devicePaused: devicePaused,
-            defaultInterface: defaultInterface
+            defaultInterface: defaultInterface,
+            networkPath: platform?.networkPathSummary
         )
     }
 
@@ -334,7 +343,8 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
             engineStatus: engineStatus,
             networkPaused: networkPaused,
             devicePaused: devicePaused,
-            defaultInterface: platform?.defaultInterfaceName ?? ""
+            defaultInterface: platform?.defaultInterfaceName ?? "",
+            networkPath: platform?.networkPathSummary
         )
     }
 
@@ -356,7 +366,8 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
         engineStatus: String? = nil,
         networkPaused: Bool? = nil,
         devicePaused: Bool? = nil,
-        defaultInterface: String? = nil
+        defaultInterface: String? = nil,
+        networkPath: String? = nil
     ) {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         if state == "connected" {
@@ -372,7 +383,8 @@ open class SingBoxPacketTunnelProvider: NEPacketTunnelProvider {
             status: engineStatus,
             networkPaused: networkPaused,
             devicePaused: devicePaused,
-            defaultInterface: defaultInterface
+            defaultInterface: defaultInterface,
+            networkPath: networkPath
         )
         try? storage?.writeStatus(status)
         storage?.writeWidgetState(status, connectedAtMs: connectedAtMs, nowMs: nowMs)

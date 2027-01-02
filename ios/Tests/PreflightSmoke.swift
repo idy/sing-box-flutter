@@ -111,6 +111,69 @@ struct PreflightSmoke {
             ownInterfaces: owned
         ) == nil)
 
+        // resolvePathDecision: when NWPath is satisfied/requiresConnection and lists ONLY
+        // virtual tunnel interfaces (e.g. IPv4-only Wi-Fi or Global mode where utun owns the
+        // default route), preserve the active physical uplink rather than deadlocking in
+        // network_paused.
+        let virtualOnly: [ApplePathPolicy.PathInterface] = [.init(name: "utun4", index: 15)]
+        let en0 = ApplePathPolicy.PathInterface(name: "en0", index: 6)
+        let pdp0 = ApplePathPolicy.PathInterface(name: "pdp_ip0", index: 7)
+        precondition(ApplePathPolicy.resolvePathDecision(
+            status: .satisfied,
+            availableInterfaces: virtualOnly,
+            ownInterfaces: ["utun4"],
+            fallbackPhysicalInterfaces: [en0, pdp0],
+            previousPhysicalInterface: en0
+        ) == .preserve(en0))
+        // Wi-Fi -> 5G handoff while NWPath only reports utun*: switch to live cellular fallback.
+        precondition(ApplePathPolicy.resolvePathDecision(
+            status: .satisfied,
+            availableInterfaces: virtualOnly,
+            ownInterfaces: ["utun4"],
+            fallbackPhysicalInterfaces: [pdp0],
+            previousPhysicalInterface: en0
+        ) == .physical(pdp0))
+        // Transient empty getifaddrs while NWPath is still satisfied on utun*: preserve previous uplink.
+        precondition(ApplePathPolicy.resolvePathDecision(
+            status: .satisfied,
+            availableInterfaces: virtualOnly,
+            ownInterfaces: ["utun4"],
+            fallbackPhysicalInterfaces: [],
+            previousPhysicalInterface: en0
+        ) == .preserve(en0))
+        // Offline recovery (no previous active uplink) with satisfied utun* + physical fallback: resume cleanly.
+        precondition(ApplePathPolicy.resolvePathDecision(
+            status: .satisfied,
+            availableInterfaces: virtualOnly,
+            ownInterfaces: ["utun4"],
+            fallbackPhysicalInterfaces: [en0],
+            previousPhysicalInterface: nil
+        ) == .physical(en0))
+        // Truly offline (.unsatisfied, e.g. Airplane Mode) MUST pause even if utun* or fallback exists.
+        precondition(ApplePathPolicy.resolvePathDecision(
+            status: .unsatisfied,
+            availableInterfaces: virtualOnly,
+            ownInterfaces: ["utun4"],
+            fallbackPhysicalInterfaces: [en0],
+            previousPhysicalInterface: en0
+        ) == .offline)
+        // Usable status with zero available interfaces at all -> offline.
+        precondition(ApplePathPolicy.resolvePathDecision(
+            status: .requiresConnection,
+            availableInterfaces: [],
+            ownInterfaces: ["utun4"],
+            fallbackPhysicalInterfaces: [en0],
+            previousPhysicalInterface: en0
+        ) == .offline)
+        // Virtual interfaces in fallback list are always ignored.
+        precondition(ApplePathPolicy.resolvePathDecision(
+            status: .satisfied,
+            availableInterfaces: virtualOnly,
+            ownInterfaces: ["utun4"],
+            fallbackPhysicalInterfaces: [.init(name: "utun9", index: 20)],
+            previousPhysicalInterface: nil
+        ) == .offline)
+
         // DNS cache flush triggers on interface switch or offline recovery, and debounces within 1.5s.
         precondition(!ApplePathPolicy.shouldClearDNSCache(previousNonEmptyInterface: "", nextInterface: "en0", wasPaused: false))
         precondition(!ApplePathPolicy.shouldClearDNSCache(previousNonEmptyInterface: "en0", nextInterface: "en0", wasPaused: false))
@@ -167,27 +230,33 @@ struct PreflightSmoke {
         let sleepingInExt = ApplePathPolicy.resolveProviderStatus(
             osIsConnected: ApplePathPolicy.isOSConnected(.reasserting),
             stopRequested: false,
-            reply: TunnelStatus("connected", status: "paused", networkPaused: false, devicePaused: true, defaultInterface: "en0"),
+            reply: TunnelStatus("connected", status: "paused", networkPaused: false, devicePaused: true, defaultInterface: "en0", networkPath: "satisfied en0#6(wifi) ipv4=true ipv6=false exp=false con=false"),
             failed: false
         )
         precondition(
             sleepingInExt?.state == "connected"
                 && sleepingInExt?.status == "paused"
                 && sleepingInExt?.devicePaused == true
+                && sleepingInExt?.networkPath == "satisfied en0#6(wifi) ipv4=true ipv6=false exp=false con=false"
                 && sleepingInExt?.event["devicePaused"] as? Bool == true
                 && sleepingInExt?.event["status"] as? String == "paused"
+                && sleepingInExt?.event["networkPath"] as? String == "satisfied en0#6(wifi) ipv4=true ipv6=false exp=false con=false"
         )
         precondition(ApplePathPolicy.resolveProviderStatus(osIsConnected: false, stopRequested: false, reply: nil, failed: true) == nil)
         precondition(ApplePathPolicy.resolveProviderStatus(osIsConnected: true, stopRequested: true, reply: nil, failed: true) == nil)
 
-        // TunnelStatus sanitizes interface names and encodes truthful health fields including devicePaused.
-        let healthy = TunnelStatus("connected", status: "connected", networkPaused: false, devicePaused: false, defaultInterface: "pdp_ip0")
+        // TunnelStatus sanitizes interface names and networkPath summaries and encodes truthful health fields.
+        let samplePath = "satisfied utun4#15(other) ipv4=true ipv6=false exp=false con=false [preserve=en0#6]"
+        let healthy = TunnelStatus("connected", status: "connected", networkPaused: false, devicePaused: false, defaultInterface: "pdp_ip0", networkPath: samplePath)
         let encoded = try JSONEncoder().encode(healthy)
         let decoded = try JSONDecoder().decode(TunnelStatus.self, from: encoded)
-        precondition(decoded.state == "connected" && decoded.status == "connected" && decoded.networkPaused == false && decoded.devicePaused == false && decoded.defaultInterface == "pdp_ip0")
-        precondition(healthy.event["defaultInterface"] as? String == "pdp_ip0" && healthy.event["networkPaused"] as? Bool == false && healthy.event["devicePaused"] as? Bool == false)
-        let tainted = TunnelStatus("connected", defaultInterface: "en0 secret=1")
+        precondition(decoded.state == "connected" && decoded.status == "connected" && decoded.networkPaused == false && decoded.devicePaused == false && decoded.defaultInterface == "pdp_ip0" && decoded.networkPath == samplePath)
+        precondition(healthy.event["defaultInterface"] as? String == "pdp_ip0" && healthy.event["networkPath"] as? String == samplePath && healthy.event["networkPaused"] as? Bool == false && healthy.event["devicePaused"] as? Bool == false)
+        let tainted = TunnelStatus("connected", defaultInterface: "en0 secret=1", networkPath: "satisfied en0\nBearer secret")
         precondition(tainted.defaultInterface == "" && tainted.event["defaultInterface"] == nil)
+        precondition(tainted.networkPath == nil && tainted.event["networkPath"] == nil)
+        precondition(TunnelStatus.sanitizeNetworkPath(String(repeating: "a", count: 161)) == nil)
+        precondition(TunnelStatus.sanitizeNetworkPath("") == nil)
 
         // Widget state mapping covers all lifecycle transitions and zeroes connectedAt when inactive.
         precondition(TunnelWidgetSync.widgetStatus(state: "connecting") == "connecting")

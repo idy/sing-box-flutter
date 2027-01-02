@@ -26,6 +26,8 @@ internal class DefaultNetworkMonitor(private val service: SingBoxVpnService) {
         private set
     @Volatile var currentInterfaceName: String = ""
         private set
+    @Volatile var currentNetworkPath: String = ""
+        private set
     @Volatile var isNetworkPaused: Boolean = false
         private set
     @Volatile private var listener: InterfaceUpdateListener? = null
@@ -110,6 +112,7 @@ internal class DefaultNetworkMonitor(private val service: SingBoxVpnService) {
             try { connectivity.unregisterNetworkCallback(callback) } finally {
                 currentNetwork = null
                 currentInterfaceName = ""
+                currentNetworkPath = ""
                 isNetworkPaused = false
                 availableNetworks.clear()
                 synchronized(publication) { lastPublishedInterfaceName = null }
@@ -183,6 +186,7 @@ internal class DefaultNetworkMonitor(private val service: SingBoxVpnService) {
             if (network == null) {
                 val shouldEmitPaused = lastPublishedInterfaceName != ""
                 currentInterfaceName = ""
+                currentNetworkPath = "offline"
                 isNetworkPaused = true
                 lastPublishedInterfaceName = ""
                 target.updateDefaultInterface("", -1, false, false)
@@ -202,19 +206,29 @@ internal class DefaultNetworkMonitor(private val service: SingBoxVpnService) {
                     }
                     val shouldEmitPaused = lastPublishedInterfaceName != ""
                     currentInterfaceName = ""
+                    currentNetworkPath = "unavailable"
                     isNetworkPaused = true
                     lastPublishedInterfaceName = ""
                     target.updateDefaultInterface("", -1, false, false)
                     if (shouldEmitPaused) lifecycleEvent = "network_paused"
                 } else {
                     val previous = lastPublishedInterfaceName
+                    val metered = !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    val validated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    val transport = when {
+                        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cell"
+                        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "eth"
+                        else -> "other"
+                    }
                     currentInterfaceName = name
+                    currentNetworkPath = "satisfied $name#$index($transport) metered=$metered validated=$validated"
                     isNetworkPaused = false
                     lastPublishedInterfaceName = name
                     target.updateDefaultInterface(
                         name,
                         index,
-                        !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+                        metered,
                         false,
                     )
                     if (previous != null && previous != name) {
